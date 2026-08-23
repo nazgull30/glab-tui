@@ -3215,7 +3215,7 @@ pub(crate) fn render_tab_wiki(
         if let Some(idx) = app.wiki.state.selected() {
             if let Some(page) = filtered.get(idx) {
                 let doc = crate::entity_editor::build_wiki_document(page);
-                super::inspector::render_entity_inspector(
+                super::inspector::render_entity_inspector_stacked(
                     f,
                     &doc,
                     detail_rect,
