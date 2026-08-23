@@ -122,11 +122,27 @@ fn handle_mouse_event(app: &mut App, mouse_event: &crossterm::event::MouseEvent)
                     }
                     OverlayKind::EditMenu => {
                         if let Some(ref mut menu) = app.edit_menu {
-                            let new = if scroll_down {
-                                (menu.selected_idx + 1).min(menu.fields.len().saturating_sub(1))
+                            let is_new = menu.is_new();
+                            let max = if is_new {
+                                menu.fields.len()
+                            } else {
+                                menu.fields.len().saturating_sub(1)
+                            };
+                            let mut new = if scroll_down {
+                                (menu.selected_idx + 1).min(max)
                             } else {
                                 menu.selected_idx.saturating_sub(1)
                             };
+                            // Skip section headers
+                            while new < menu.fields.len()
+                                && menu.fields[new].kind == crate::app::FieldType::Section
+                            {
+                                if scroll_down {
+                                    new = (new + 1).min(max);
+                                } else {
+                                    new = new.saturating_sub(1);
+                                }
+                            }
                             menu.selected_idx = new;
                             menu.state.select(Some(new));
                         }
@@ -196,7 +212,7 @@ fn handle_mouse_event(app: &mut App, mouse_event: &crossterm::event::MouseEvent)
                 let inner = border_inner(*rect);
                 match kind {
                     OverlayKind::ConfirmPopup => {
-                        handle_confirm_popup_mouse(app, *rect, row, col);
+                        handle_submit_dialog_mouse(app, *rect, row, col);
                         return;
                     }
                     OverlayKind::ColumnFilter => {
@@ -265,224 +281,51 @@ fn handle_mouse_event(app: &mut App, mouse_event: &crossterm::event::MouseEvent)
     }
 }
 
-/// Mouse click on confirm popup YES/NO buttons.
-fn handle_confirm_popup_mouse(app: &mut App, rect: ratatui::layout::Rect, row: u16, col: u16) {
-    // Footer area: last 3 rows of 60x9 = rows 6-8
-    let footer_y = rect.y + 6;
-    if row < footer_y || row >= rect.y + rect.height {
+/// Mouse click on SubmitDialog buttons and option rows.
+///
+/// The dialog button band sits at the bottom of the popup area; the
+/// options (if any) sit between the body and the button band. Clicks
+/// outside both zones are ignored — keyboard navigation still drives
+/// the dialog otherwise.
+fn handle_submit_dialog_mouse(app: &mut App, rect: ratatui::layout::Rect, row: u16, col: u16) {
+    let Some(dialog) = app.submit_dialog.as_ref() else {
+        return;
+    };
+
+    let button_height: u16 = 3;
+    let band_top = rect.y + rect.height.saturating_sub(button_height);
+
+    // Click anywhere in the button band.
+    if row >= band_top && row < rect.y + rect.height {
+        let mid = rect.x + rect.width / 2;
+        let cancel_idx = dialog.cancel_idx();
+        let new_cursor = if col < mid { 0 } else { cancel_idx };
+        if let Some(d) = app.submit_dialog.as_mut() {
+            d.cursor_idx = new_cursor;
+        }
+        let key = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        if let Some(tx) = app.tx.clone() {
+            let _ = handle_submit_dialog(app, &key, tx);
+        }
         return;
     }
-    let inner = border_inner(rect);
-    let mid = inner.x + inner.width / 2;
-    if col < mid {
-        app.confirm_popup_selected_yes = true;
-    } else {
-        app.confirm_popup_selected_yes = false;
-    }
-    // Execute or cancel
-    if let Some(confirm_action) = app.confirm_popup.take() {
-        if app.confirm_popup_selected_yes {
-            let client = app.gitlab_client.clone();
-            let project_path = app.project_context.clone();
-            let tx = client.as_ref().and_then(|c| c.tx.clone());
-            if let (Some(client), Some(tx)) = (client, tx) {
-                match confirm_action {
-                    crate::app::ConfirmAction::DeleteMilestone(iid) => {
-                        tokio::spawn(async move {
-                            let res = crate::domain::milestones::delete_milestone(
-                                &client,
-                                &project_path,
-                                iid,
-                            )
-                            .await;
-                            match res {
-                                Ok(_) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Milestones,
-                                        Ok(()),
-                                    ));
-                                    let _ = tx.send(crate::event::Event::MilestoneDeleted);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Milestones,
-                                        Err(e.to_string()),
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                    crate::app::ConfirmAction::DeleteRelease(tag_name) => {
-                        tokio::spawn(async move {
-                            let res = crate::domain::releases::delete_release(
-                                &client,
-                                &project_path,
-                                &tag_name,
-                            )
-                            .await;
-                            match res {
-                                Ok(_) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Releases,
-                                        Ok(()),
-                                    ));
-                                    let _ = tx.send(crate::event::Event::ReleaseDeleted);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Releases,
-                                        Err(e.to_string()),
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                    crate::app::ConfirmAction::DeleteBranch(branch_name) => {
-                        tokio::spawn(async move {
-                            let res = crate::domain::branches::delete_branch(
-                                &client,
-                                &project_path,
-                                &branch_name,
-                            )
-                            .await;
-                            let _ = tx.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::Branches,
-                                res.map(|_| ())
-                                    .map_err(|e| format!("Failed to delete branch: {}", e)),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::CloseIssue(iid) => {
-                        if let Some(pos) = app.issues.items.iter().position(|i| i.iid == iid) {
-                            app.issues.items.remove(pos);
-                        }
-                        app.update_filter_selection();
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let result = client.close_issue(&project_path, iid).await;
-                            let _ = tx2.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::Issues,
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::DeleteIssue(iid) => {
-                        tokio::spawn(async move {
-                            let res = client.delete_issue(&project_path, iid).await;
-                            match res {
-                                Ok(_) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Issues,
-                                        Ok(()),
-                                    ));
-                                    let _ = tx.send(crate::event::Event::IssueDeleted);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::Issues,
-                                        Err(format!("Failed to delete issue: {}", e)),
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                    crate::app::ConfirmAction::CloseMr(iid) => {
-                        if let Some(pos) = app.mrs.items.iter().position(|m| m.iid == iid) {
-                            app.mrs.items.remove(pos);
-                        }
-                        app.update_filter_selection();
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let result = client.close_mr(&project_path, iid).await;
-                            let _ = tx2.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::MergeRequests,
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::DeleteMr(iid) => {
-                        tokio::spawn(async move {
-                            let res = client.delete_mr(&project_path, iid).await;
-                            match res {
-                                Ok(_) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::MergeRequests,
-                                        Ok(()),
-                                    ));
-                                    let _ = tx.send(crate::event::Event::MrDeleted);
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(crate::event::Event::CommandCompleted(
-                                        crate::app::Tab::MergeRequests,
-                                        Err(format!("Failed to delete merge request: {}", e)),
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                    crate::app::ConfirmAction::MergeMr(iid) => {
-                        if let Some(pos) = app.mrs.items.iter().position(|m| m.iid == iid) {
-                            app.mrs.items.remove(pos);
-                        }
-                        app.update_filter_selection();
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let result =
-                                client.merge_mr(&project_path, iid, true, true, None).await;
-                            let _ = tx2.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::MergeRequests,
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::RevokeMr(iid) => {
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let result = client.revoke_mr(&project_path, iid).await;
-                            let _ = tx2.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::MergeRequests,
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::RebaseMr(iid) => {
-                        let tx2 = tx.clone();
-                        tokio::spawn(async move {
-                            let result = client.rebase_mr(&project_path, iid).await;
-                            let _ = tx2.send(crate::event::Event::CommandCompleted(
-                                crate::app::Tab::MergeRequests,
-                                result.map_err(|e| e.to_string()),
-                            ));
-                        });
-                    }
-                    crate::app::ConfirmAction::SubmitReview(mr_iid) => {
-                        app.selector = Some(crate::app::Selector {
-                            title: " Submit Pull Request Review ".to_string(),
-                            all_items: vec![
-                                "Approve".to_string(),
-                                "Request Changes".to_string(),
-                                "Comment".to_string(),
-                            ],
-                            selected_items: std::collections::HashSet::new(),
-                            cursor_idx: 0,
-                            search_query: String::new(),
-                            is_filtering: false,
-                            is_loading: false,
-                            entity_iid: mr_iid,
-                            entity_type: "mr".to_string(),
-                            field_type: "review_submit_status".to_string(),
-                            multi_select: false,
-                            state: ratatui::widgets::ListState::default(),
-                        });
-                    }
-                }
-            }
-        } else {
-            // NO clicked — if the confirm_action was SubmitReview, clean up
-            if matches!(confirm_action, crate::app::ConfirmAction::SubmitReview(_)) {
-                app.draft_comments.clear();
-                app.in_review_mode = false;
-                app.diff_view = None;
+
+    // Option rows sit just above the separator, after the body.
+    let body_lines =
+        crate::utils::format::wrap_text(&dialog.body, crate::app::SubmitDialog::BODY_INNER_WIDTH)
+            .len()
+            .max(1);
+    let option_rows = dialog.options.len();
+    if option_rows > 0 {
+        let options_y_start = rect.y + 2 + body_lines as u16;
+        if row >= options_y_start && row < options_y_start + option_rows as u16 {
+            let option_idx = (row - options_y_start) as usize;
+            if let Some(d) = app.submit_dialog.as_mut() {
+                d.cursor_idx = option_idx + 1;
+                d.toggle_focused_option();
             }
         }
     }
@@ -652,7 +495,6 @@ fn handle_configure_mouse(app: &mut App, rect: ratatui::layout::Rect, row: u16, 
     let cols = tab.columns(kind);
     let group_cols: Vec<&str> = cols.iter().copied().collect();
     let columns_list: Vec<(usize, &str)> = cols.iter().copied().enumerate().collect();
-    let themes = crate::config::all_theme_presets();
 
     // Build layout same as rendering
     let inner = border_inner(rect);
@@ -681,12 +523,6 @@ fn handle_configure_mouse(app: &mut App, rect: ratatui::layout::Rect, row: u16, 
     y_off += 1; // header
     let page_size_start = y_off;
     y_off += 1; // value
-    y_off += 1; // spacer
-    // THEME header
-    y_off += 1;
-    let theme_start = y_off;
-    let theme_end = theme_start + themes.len() as u16;
-    y_off = theme_end;
     y_off += 1; // spacer
     // SAVE
     y_off += 1;
@@ -724,12 +560,6 @@ fn handle_configure_mouse(app: &mut App, rect: ratatui::layout::Rect, row: u16, 
         app.column_checklist_idx = group_end as usize + idx;
     } else if row == page_size_start {
         app.editing_page_size = true;
-    } else if row >= theme_start && row < theme_end {
-        let idx = (row - theme_start) as usize;
-        if idx < themes.len() {
-            app.config.theme_preset = Some(themes[idx].to_string());
-            app.apply_config();
-        }
     } else if row == save_y {
         app.save_menu_open = true;
     }
@@ -884,7 +714,7 @@ async fn main() -> Result<()> {
     }
     app.update_filter_selection();
 
-    if let Ok(mut client) = domain::client::GitlabClient::new().await {
+    if let Ok(mut client) = domain::client::GitlabClient::new(&app.config).await {
         client.page_size = app.config.page_size;
         client.api_per_page = app.config.api_per_page_clamped();
         client.tx = Some(events.sender());
@@ -902,7 +732,7 @@ async fn main() -> Result<()> {
             command: "Initialization: gitlab client".to_string(),
             status: "Failed: Failed to initialize GitLab client".to_string(),
         });
-        app.error_message = Some("Failed to initialize GitLab client".to_string());
+        app.show_error("Failed to initialize GitLab client".to_string());
     }
 
     // If we couldn't detect a valid project, prompt to select a cached repo
@@ -1021,29 +851,54 @@ async fn main() -> Result<()> {
         if app.active_tab == app::Tab::Milestones {
             if let Some(client) = &app.gitlab_client {
                 if let Some(idx) = app.milestones.state.selected() {
-                    let milestone_iid = app.filtered_milestones().get(idx).map(|m| m.iid);
-                    if let Some(iid) = milestone_iid {
-                        if app.selected_milestone_iid != Some(iid) {
-                            app.selected_milestone_iid = Some(iid);
-                            // Use cached data if available; only fetch if not yet cached
-                            if let Some(cached) = app.milestone_issues_cache.get(&iid) {
+                    let milestone = app
+                        .filtered_milestones()
+                        .get(idx)
+                        .map(|m| (m.iid, m.title.clone()));
+                    if let Some((milestone_iid, milestone_title)) = milestone {
+                        if app.selected_milestone_iid != Some(milestone_iid) {
+                            app.selected_milestone_iid = Some(milestone_iid);
+                            // Use cached data if available; only fetch if not yet cached.
+                            // An empty cached list is NOT treated as data: it is what a
+                            // failed/buggy fetch (e.g. `--milestone <iid>` matching nothing)
+                            // leaves behind, and trusting it would freeze progress at 0%.
+                            let cached = app
+                                .milestone_issues_cache
+                                .get(&milestone_iid)
+                                .filter(|c| !c.is_empty());
+                            if let Some(cached) = cached {
                                 app.selected_milestone_issues = Some(cached.clone());
                             } else {
                                 app.selected_milestone_issues = None;
                                 let client_clone = client.clone();
                                 let project_context = app.project_context.clone();
+                                // `glab issue list --milestone` filters by milestone
+                                // title, not iid — passing the title here is required
+                                // for the glab backend to return any issues.
                                 let tx = events.sender();
                                 tokio::spawn(async move {
-                                    if let Ok(issues) = domain::milestones::list_milestone_issues(
+                                    match domain::milestones::list_milestone_issues(
                                         &client_clone,
                                         &project_context,
-                                        iid,
+                                        milestone_iid,
+                                        &milestone_title,
                                     )
                                     .await
                                     {
-                                        let _ = tx.send(Event::MilestoneIssuesFetched(iid, issues));
-                                    } else {
-                                        let _ = tx.send(Event::MilestoneIssuesFetched(iid, vec![]));
+                                        Ok(issues) => {
+                                            let _ = tx.send(Event::MilestoneIssuesFetched(
+                                                milestone_iid,
+                                                issues,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            // Don't silently substitute an empty list: that
+                                            // renders as 0% progress with no explanation.
+                                            let _ = tx.send(Event::FetchFailed(
+                                                app::Tab::Milestones,
+                                                format!("Failed to fetch milestone issues: {e}"),
+                                            ));
+                                        }
                                     }
                                 });
                             }
@@ -1059,6 +914,34 @@ async fn main() -> Result<()> {
             match event {
                 Event::Tick => {
                     app.tick();
+                    if app.active_tab == app::Tab::Jobs
+                        && app.job_trace_follow
+                        && app.job_trace.is_some()
+                        && !app.job_trace_loading
+                        && app.job_trace_last_refresh.elapsed() >= std::time::Duration::from_secs(5)
+                    {
+                        if let Some(selected) = app.jobs.state.selected() {
+                            if let Some(job) = app.filtered_jobs().get(selected) {
+                                if let Some(client) = app.gitlab_client.clone() {
+                                    let project = app.project_context.clone();
+                                    let tx = events.sender();
+                                    let job_id = job.id();
+                                    app.job_trace_loading = true;
+                                    app.job_trace_last_refresh = std::time::Instant::now();
+                                    tokio::spawn(async move {
+                                        let result = domain::pipelines::get_job_trace(
+                                            &client, &project, job_id,
+                                        )
+                                        .await;
+                                        let _ = tx.send(Event::JobTraceFetched(
+                                            job_id,
+                                            result.map_err(|e| e.to_string()),
+                                        ));
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if app.active_tab != last_active_tab {
                         last_active_tab = app.active_tab;
                         last_refresh = std::time::Instant::now();
@@ -1155,12 +1038,13 @@ async fn main() -> Result<()> {
                         match result {
                             Ok(trace) => {
                                 app.job_trace = Some(trace);
-                                app.job_trace_needs_scroll_to_bottom = true;
+                                app.job_trace_needs_scroll_to_bottom = app.job_trace_follow;
+                                app.job_trace_last_refresh = std::time::Instant::now();
                                 app.details_zoomed = true;
                                 app.detail_visible = true;
                             }
                             Err(e) => {
-                                app.error_message = Some(e);
+                                app.show_error(e);
                             }
                         }
                     }
@@ -1254,7 +1138,15 @@ async fn main() -> Result<()> {
                 Event::MilestoneIssuesFetched(iid, issues) => {
                     let mut fallback_success = false;
                     if issues.is_empty() {
-                        if let Some(cached) = app.project_cache.milestone_issues.get(&iid) {
+                        // Only fall back to a cached list that actually has data;
+                        // a cached empty list is indistinguishable from a failed
+                        // fetch and must not mask a real 0% progress display.
+                        if let Some(cached) = app
+                            .project_cache
+                            .milestone_issues
+                            .get(&iid)
+                            .filter(|c| !c.is_empty())
+                        {
                             app.milestone_issues_cache.insert(iid, cached.clone());
                             if app.selected_milestone_iid == Some(iid) {
                                 app.selected_milestone_issues = Some(cached.clone());
@@ -1277,6 +1169,10 @@ async fn main() -> Result<()> {
                 Event::MilestoneUpdated | Event::MilestoneClosed | Event::MilestoneReopened => {
                     app.status_message = None;
                     app.project_cache.milestones = app.milestones.items.clone();
+                    app.milestone_issues_cache.clear();
+                    app.selected_milestone_issues = None;
+                    app.selected_milestone_iid = None;
+                    app.project_cache.milestone_issues.clear();
                     crate::utils::cache::save_cache(&app.project_context, &app.project_cache);
                 }
                 Event::MilestoneDeleted => {
@@ -1418,13 +1314,7 @@ async fn main() -> Result<()> {
                         }
                         crate::utils::cache::save_cache(&app.project_context, &app.project_cache);
                         if let Some(mut selector) = app.selector.take() {
-                            if selector.field_type == "milestone" {
-                                let mut ms_items = vec!["None".to_string()];
-                                ms_items.extend(items.into_iter().filter(|i| i != "None"));
-                                selector.all_items = ms_items;
-                            } else {
-                                selector.all_items = items;
-                            }
+                            selector.all_items = items;
                             selector.is_loading = false;
                             app.selector = Some(selector);
                         }
@@ -1480,7 +1370,7 @@ async fn main() -> Result<()> {
                     if has_cached_items {
                         app.status_message = Some("Offline / Connection failed".to_string());
                     } else {
-                        app.error_message = Some(err_msg);
+                        app.show_error(err_msg);
                     }
                 }
                 Event::DiffFetched {
@@ -1489,7 +1379,13 @@ async fn main() -> Result<()> {
                     comments,
                 } => {
                     app.diff_loading = false;
-                    app.diff_view = Some(crate::app::DiffView::new(mr_iid, raw_diff));
+                    let mut diff_view = crate::app::DiffView::new(mr_iid, raw_diff);
+                    // Restore the files marked as reviewed on an earlier pass.
+                    diff_view.restore_review_state(
+                        app.reviewed_files_for_mr(mr_iid),
+                        app.hide_reviewed_files,
+                    );
+                    app.diff_view = Some(diff_view);
                     app.current_comments = comments;
                     app.last_fetched_mr_iid = Some(mr_iid);
                     app.in_review_mode = true;
@@ -1503,14 +1399,7 @@ async fn main() -> Result<()> {
                 }
                 Event::DiffFetchFailed(err_msg) => {
                     app.diff_loading = false;
-                    app.error_message = Some(err_msg.clone());
-                    if let Some(pos) = app
-                        .terminal_commands
-                        .iter()
-                        .rposition(|cmd| cmd.command.contains("diff") && cmd.status == "Running")
-                    {
-                        app.terminal_commands[pos].status = format!("Failed: {}", err_msg);
-                    }
+                    app.show_error(err_msg);
                 }
                 Event::TerminalCommandLogged {
                     timestamp,
@@ -1558,24 +1447,17 @@ async fn main() -> Result<()> {
                     terminal.draw(|f| ui::render(f, &mut app))?;
                 }
                 Event::CommandCompleted(tab, res) => {
-                    let status = match &res {
-                        Ok(_) => "Success".to_string(),
-                        Err(e) => format!("Failed: {}", e),
-                    };
-                    if let Some(pos) = app.terminal_commands.iter().rposition(|cmd| {
-                        (cmd.command.contains("glab")
-                            || cmd.command.contains("gh")
-                            || cmd.command.contains("submit")
-                            || cmd.command.contains("bulk"))
-                            && cmd.status == "Running"
-                    }) {
-                        app.terminal_commands[pos].status = status.clone();
-                    } else if let Some(pos) = app
-                        .terminal_commands
-                        .iter()
-                        .rposition(|cmd| cmd.status == "Running")
-                    {
-                        app.terminal_commands[pos].status = status.clone();
+                    match &res {
+                        Ok(_) => {
+                            if let Some(pos) = app
+                                .terminal_commands
+                                .iter()
+                                .rposition(|cmd| cmd.status == "Running")
+                            {
+                                app.terminal_commands[pos].status = "Success".to_string();
+                            }
+                        }
+                        Err(_) => {}
                     }
                     match res {
                         Ok(_) => {
@@ -1597,17 +1479,9 @@ async fn main() -> Result<()> {
                                 let mr_iid = diff_view.mr_iid;
                                 let mr_iid_str = mr_iid.to_string();
                                 tokio::spawn(async move {
-                                    let is_github = match tokio::process::Command::new("git")
-                                        .args(["remote", "get-url", "origin"])
-                                        .output()
-                                        .await
-                                        .map(|o| {
-                                            String::from_utf8_lossy(&o.stdout)
-                                                .contains("github.com")
-                                        }) {
-                                        Ok(true) => true,
-                                        _ => false,
-                                    };
+                                    let is_github = client
+                                        .as_ref()
+                                        .is_some_and(|client| client.kind().is_github());
 
                                     let program = if is_github { "gh" } else { "glab" };
                                     let (entity, sub) = if is_github {
@@ -1659,7 +1533,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(err) => {
-                            app.error_message = Some(err);
+                            app.show_error(err);
                         }
                     }
                 }
@@ -1680,13 +1554,14 @@ async fn main() -> Result<()> {
                         && app.text_input.is_none()
                         && app.edit_menu.is_none()
                         && app.selector.is_none()
+                        && !app.show_help
                         && !app.focus_column_checklist
                     {
                         app.quit();
                         continue;
                     }
 
-                    if handle_confirm_popup(&mut app, &key_event, &mut terminal, events.sender())
+                    if handle_submit_dialog(&mut app, &key_event, events.sender())
                         || handle_help_keybinding(&mut app, &key_event)
                         || handle_help_overlay(&mut app, &key_event)
                         || handle_switch_repo(&mut app, &key_event)
@@ -1993,23 +1868,6 @@ async fn main() -> Result<()> {
                                                 {
                                                     let temp_str =
                                                         temp_path.to_string_lossy().to_string();
-
-                                                    let is_github =
-                                                        match tokio::process::Command::new("git")
-                                                            .args(["remote", "get-url", "origin"])
-                                                            .output()
-                                                            .await
-                                                        {
-                                                            Ok(output)
-                                                                if output.status.success() =>
-                                                            {
-                                                                let url = String::from_utf8_lossy(
-                                                                    &output.stdout,
-                                                                );
-                                                                url.contains("github.com")
-                                                            }
-                                                            _ => false,
-                                                        };
 
                                                     let program =
                                                         if is_github { "gh" } else { "glab" };
@@ -2744,7 +2602,7 @@ async fn main() -> Result<()> {
                                         // (no CLI call — iid==0 means this entity is not yet created)
                                         if let Some(ref mut menu) = app.edit_menu {
                                             if let Some(field) = menu.fields.get_mut(field_idx) {
-                                                field.1 = value.clone();
+                                                field.value = value.clone();
                                             }
                                         }
                                     }
@@ -2953,7 +2811,10 @@ async fn main() -> Result<()> {
                                                         app.project_context = context;
                                                     }
                                                     if let Ok(mut client) =
-                                                        domain::client::GitlabClient::new().await
+                                                        domain::client::GitlabClient::new(
+                                                            &app.config,
+                                                        )
+                                                        .await
                                                     {
                                                         client.page_size = app.config.page_size;
                                                         client.api_per_page =
@@ -2978,6 +2839,9 @@ async fn main() -> Result<()> {
                                                     app.milestones.items.clear();
                                                     app.pipeline_jobs.clear();
                                                     app.fetching_pipelines.clear();
+                                                    app.edit_menu = None;
+                                                    app.selected_milestone_issues = None;
+                                                    app.selected_milestone_iid = None;
 
                                                     let cache = crate::utils::cache::load_cache(
                                                         &app.project_context,
@@ -3000,6 +2864,8 @@ async fn main() -> Result<()> {
                                                     app.environments.items = cache.environments;
                                                     app.milestone_issues_cache =
                                                         cache.milestone_issues;
+                                                    app.cached_labels = cache.labels;
+                                                    app.cached_members = cache.members;
 
                                                     let has_any_cached =
                                                         !app.issues.items.is_empty()
@@ -3096,15 +2962,20 @@ async fn main() -> Result<()> {
                                                             app.active_tab,
                                                             events.sender(),
                                                         );
+                                                        spawn_fetch_repo_attributes(
+                                                            &client.clone().muted(),
+                                                            &app.project_context,
+                                                            events.sender(),
+                                                        );
                                                     }
                                                 } else {
-                                                    app.error_message = Some(format!(
+                                                    app.show_error(format!(
                                                         "Could not change directory to: {}",
                                                         path
                                                     ));
                                                 }
                                             } else {
-                                                app.error_message = Some(format!(
+                                                app.show_error(format!(
                                                     "Not a valid git repository: {}",
                                                     path
                                                 ));
@@ -3123,7 +2994,7 @@ async fn main() -> Result<()> {
                                         }
                                         let choice = selected_val.unwrap_or_default();
                                         let mut desc_val = String::new();
-                                        if choice != "None (blank)" {
+                                        if choice != "-- (blank)" {
                                             let templates = list_templates("issue");
                                             if let Some(content) = templates
                                                 .iter()
@@ -3134,28 +3005,48 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                         if let Some(ref mut menu) = app.edit_menu {
-                                            if let Some(f) = menu
-                                                .fields
-                                                .iter_mut()
-                                                .find(|f| f.0 == "Description")
-                                            {
-                                                f.1 = desc_val.clone();
+                                            if let Some(f) = menu.fields.iter_mut().find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            }) {
+                                                f.value = desc_val.clone();
                                             }
-                                            let field_idx = menu.selected_idx;
-                                            let cursor_idx = desc_val.len();
-                                            app.text_input = Some(crate::app::TextInput {
-                                                title: " Edit Description ".to_string(),
-                                                value: desc_val,
-                                                cursor_idx,
-                                                action: crate::app::TextInputAction::EditNewField {
-                                                    field_idx,
+                                        } else {
+                                            let is_github = app.is_github();
+                                            let fields = crate::entity_editor::issue_fields(
+                                                String::new(),
+                                                String::new(),
+                                                String::new(),
+                                                String::new(),
+                                                "No".to_string(),
+                                                String::new(),
+                                                "0".to_string(),
+                                                desc_val,
+                                                is_github,
+                                            );
+                                            app.open_edit_menu(crate::app::EditMenu {
+                                                title: "Create Issue".to_string(),
+                                                fields,
+                                                selected_idx: 0,
+                                                entity_iid: 0,
+                                                entity_kind:
+                                                    crate::app::EditEntityKind::CreateIssue,
+                                                state: {
+                                                    let mut s = ListState::default();
+                                                    s.select(Some(0));
+                                                    s
                                                 },
+                                                workflow_inputs: vec![],
+                                                cursor_pos: 0,
+                                                editing: false,
+                                                desc_scroll: 0,
                                             });
                                         }
                                         continue;
                                     }
 
-                                    if field_type == "mr_template_selector" {
+                                    if field_type == "description_action" {
                                         let filtered_items = selector.get_filtered_items();
                                         let mut selected_val =
                                             selector.selected_items.iter().next().cloned();
@@ -3164,50 +3055,209 @@ async fn main() -> Result<()> {
                                                 Some(filtered_items[selector.cursor_idx].clone());
                                         }
                                         let choice = selected_val.unwrap_or_default();
-                                        let mut desc_val = String::new();
-                                        if choice != "None (blank)" {
-                                            let templates = list_templates("mr");
-                                            if let Some(content) = templates
-                                                .iter()
-                                                .find(|(n, _)| n == &choice)
-                                                .map(|(_, c)| c)
+                                        let entity_iid = selector.entity_iid;
+                                        let entity_type = selector.entity_type.clone();
+
+                                        if choice == "Open in Editor" {
+                                            // Get current description from edit menu or entity data
+                                            let current_desc = if entity_iid == 0
+                                                || entity_type.starts_with("new_")
                                             {
+                                                app.edit_menu
+                                                    .as_ref()
+                                                    .and_then(|m| {
+                                                        m.fields
+                                                            .iter()
+                                                            .find(|f| {
+                                                                (f.label == "Description"
+                                                                    || f.label
+                                                                        == "Release Notes")
+                                                                    && f.kind
+                                                                        == crate::app::FieldType::Text
+                                                            })
+                                                            .map(|f| f.value.clone())
+                                                    })
+                                                    .unwrap_or_default()
+                                            } else if entity_type == "issue"
+                                                || entity_type == "edit_issue"
+                                            {
+                                                app.issues
+                                                    .items
+                                                    .iter()
+                                                    .find(|i| i.iid == entity_iid)
+                                                    .and_then(|i| i.description.clone())
+                                                    .unwrap_or_default()
+                                            } else if entity_type == "milestone"
+                                                || entity_type == "edit_milestone"
+                                            {
+                                                app.milestones
+                                                    .items
+                                                    .iter()
+                                                    .find(|m| m.iid == entity_iid)
+                                                    .and_then(|m| m.description.clone())
+                                                    .unwrap_or_default()
+                                            } else {
+                                                app.mrs
+                                                    .items
+                                                    .iter()
+                                                    .find(|m| m.iid == entity_iid)
+                                                    .and_then(|m| m.description.clone())
+                                                    .unwrap_or_default()
+                                            };
+                                            if let Some(new_desc) = crate::editor::edit_in_editor(
+                                                &current_desc,
+                                                &mut terminal,
+                                            ) {
                                                 if let Some(ref mut menu) = app.edit_menu {
-                                                    let issue_iid = menu.entity_iid;
-                                                    if issue_iid > 0 {
-                                                        desc_val = format!(
-                                                            "Closes #{}\n\n{}",
-                                                            issue_iid, content
-                                                        );
-                                                    } else {
-                                                        desc_val = content.clone();
+                                                    if let Some(f) =
+                                                        menu.fields.iter_mut().find(|f| {
+                                                            (f.label == "Description"
+                                                                || f.label == "Release Notes")
+                                                                && f.kind
+                                                                    == crate::app::FieldType::Text
+                                                        })
+                                                    {
+                                                        f.value = new_desc.clone();
                                                     }
                                                 }
+                                                // Apply the change to the backend
+                                                let Some(client) = app.gitlab_client.clone() else {
+                                                    continue;
+                                                };
+                                                let project_path = app.project_context.clone();
+                                                let result = if entity_type == "issue"
+                                                    || entity_type == "edit_issue"
+                                                {
+                                                    client
+                                                        .update_issue_description(
+                                                            &project_path,
+                                                            entity_iid,
+                                                            &new_desc,
+                                                        )
+                                                        .await
+                                                } else if entity_type == "milestone"
+                                                    || entity_type == "edit_milestone"
+                                                {
+                                                    crate::domain::milestones::update_milestone(
+                                                        &client,
+                                                        &project_path,
+                                                        entity_iid,
+                                                        &app.milestones
+                                                            .items
+                                                            .iter()
+                                                            .find(|m| m.iid == entity_iid)
+                                                            .map(|m| m.title.clone())
+                                                            .unwrap_or_default(),
+                                                        &new_desc,
+                                                        app.milestones
+                                                            .items
+                                                            .iter()
+                                                            .find(|m| m.iid == entity_iid)
+                                                            .and_then(|m| m.start_date.clone())
+                                                            .as_deref(),
+                                                        app.milestones
+                                                            .items
+                                                            .iter()
+                                                            .find(|m| m.iid == entity_iid)
+                                                            .and_then(|m| m.due_date.clone())
+                                                            .as_deref(),
+                                                    )
+                                                    .await
+                                                } else {
+                                                    client
+                                                        .update_mr_description(
+                                                            &project_path,
+                                                            entity_iid,
+                                                            &new_desc,
+                                                        )
+                                                        .await
+                                                };
+                                                if let Err(e) = result {
+                                                    app.show_error(format!(
+                                                        "Failed to update description: {}",
+                                                        e
+                                                    ));
+                                                }
                                             }
-                                        }
-                                        if let Some(ref mut menu) = app.edit_menu {
-                                            if let Some(f) = menu
-                                                .fields
-                                                .iter_mut()
-                                                .find(|f| f.0 == "Description")
+                                        } else {
+                                            // Edit Inline — open TextInput
+                                            let current_val = if entity_iid == 0
+                                                || entity_type.starts_with("new_")
                                             {
-                                                f.1 = desc_val.clone();
-                                            }
-                                            let field_idx = menu.selected_idx;
-                                            let cursor_idx = desc_val.len();
+                                                app.edit_menu
+                                                    .as_ref()
+                                                    .and_then(|m| {
+                                                        m.fields
+                                                            .iter()
+                                                            .find(|f| {
+                                                                (f.label == "Description"
+                                                                    || f.label
+                                                                        == "Release Notes")
+                                                                    && f.kind
+                                                                        == crate::app::FieldType::Text
+                                                            })
+                                                            .map(|f| f.value.clone())
+                                                    })
+                                                    .unwrap_or_default()
+                                            } else if entity_type == "issue"
+                                                || entity_type == "edit_issue"
+                                            {
+                                                app.issues
+                                                    .items
+                                                    .iter()
+                                                    .find(|i| i.iid == entity_iid)
+                                                    .and_then(|i| i.description.clone())
+                                                    .unwrap_or_default()
+                                            } else if entity_type == "milestone"
+                                                || entity_type == "edit_milestone"
+                                            {
+                                                app.milestones
+                                                    .items
+                                                    .iter()
+                                                    .find(|m| m.iid == entity_iid)
+                                                    .and_then(|m| m.description.clone())
+                                                    .unwrap_or_default()
+                                            } else {
+                                                app.mrs
+                                                    .items
+                                                    .iter()
+                                                    .find(|m| m.iid == entity_iid)
+                                                    .and_then(|m| m.description.clone())
+                                                    .unwrap_or_default()
+                                            };
+                                            let action = if entity_iid == 0
+                                                || entity_type.starts_with("new_")
+                                            {
+                                                crate::app::TextInputAction::EditNewField {
+                                                    field_idx: app
+                                                        .edit_menu
+                                                        .as_ref()
+                                                        .and_then(|m| {
+                                                            m.fields.iter().position(|f| {
+                                                                f.label == "Description"
+                                                                    || f.label == "Release Notes"
+                                                            })
+                                                        })
+                                                        .unwrap_or(0),
+                                                }
+                                            } else {
+                                                crate::app::TextInputAction::EditField {
+                                                    entity_iid,
+                                                    entity_type: entity_type.clone(),
+                                                    field_type: "description".to_string(),
+                                                }
+                                            };
                                             app.text_input = Some(crate::app::TextInput {
                                                 title: " Edit Description ".to_string(),
-                                                value: desc_val,
-                                                cursor_idx,
-                                                action: crate::app::TextInputAction::EditNewField {
-                                                    field_idx,
-                                                },
+                                                value: current_val.clone(),
+                                                cursor_idx: current_val.len(),
+                                                action,
                                             });
                                         }
                                         continue;
                                     }
 
-                                    if field_type == "create_mr" {
+                                    if field_type == "theme_selector" {
                                         let filtered_items = selector.get_filtered_items();
                                         let mut selected_val =
                                             selector.selected_items.iter().next().cloned();
@@ -3215,124 +3265,12 @@ async fn main() -> Result<()> {
                                             selected_val =
                                                 Some(filtered_items[selector.cursor_idx].clone());
                                         }
-
                                         app.selector = None;
-
-                                        let is_github = app.is_github();
-                                        let pr_suffix = if is_github {
-                                            "Pull Request"
-                                        } else {
-                                            "Merge Request"
-                                        };
-
-                                        let mut title_val = String::new();
-                                        let mut labels_val = String::new();
-                                        let mut assignees_val = String::new();
-                                        let mut milestone_val = String::new();
-                                        let mut source_branch_val =
-                                            get_current_branch().unwrap_or_default();
-                                        let mut description_val = String::new();
-                                        let mut issue_iid = 0;
-
-                                        if let Some(item) = selected_val {
-                                            if item != "Create blank (No issue)" {
-                                                let id_val = item.clone();
-                                                let parsed_iid = if id_val.starts_with('#') {
-                                                    id_val
-                                                        .strip_prefix('#')
-                                                        .and_then(|s| {
-                                                            s.split(|c: char| !c.is_numeric())
-                                                                .next()
-                                                        })
-                                                        .and_then(|s| s.parse::<u64>().ok())
-                                                } else {
-                                                    id_val.trim().parse::<u64>().ok()
-                                                };
-
-                                                if let Some(iid) = parsed_iid {
-                                                    if let Some(issue) = app
-                                                        .issues
-                                                        .items
-                                                        .iter()
-                                                        .find(|i| i.iid == iid)
-                                                    {
-                                                        issue_iid = issue.iid;
-                                                        title_val = issue.title.clone();
-                                                        source_branch_val = format!(
-                                                            "{}-{}",
-                                                            issue.iid,
-                                                            slugify(&issue.title)
-                                                        );
-                                                        if !issue.labels.is_empty() {
-                                                            labels_val = issue.labels.join(", ");
-                                                        }
-                                                        if !issue.assignees.is_empty() {
-                                                            assignees_val = issue
-                                                                .assignees
-                                                                .iter()
-                                                                .map(|a| format!("@{}", a.username))
-                                                                .collect::<Vec<_>>()
-                                                                .join(", ");
-                                                        }
-                                                        if let Some(ref m) = issue.milestone {
-                                                            milestone_val = m.title.clone();
-                                                        }
-                                                        if let Some(ref d) = issue.description {
-                                                            description_val = format!(
-                                                                "Closes #{}\n\n{}",
-                                                                issue.iid, d
-                                                            );
-                                                        } else {
-                                                            let mr_tmpl =
-                                                                get_default_template("mr")
-                                                                    .unwrap_or_default();
-                                                            if mr_tmpl.is_empty() {
-                                                                description_val = format!(
-                                                                    "Closes #{}",
-                                                                    issue.iid
-                                                                );
-                                                            } else {
-                                                                description_val = format!(
-                                                                    "Closes #{}\n\n{}",
-                                                                    issue.iid, mr_tmpl
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                        if let Some(name) = selected_val {
+                                            crate::config::set_theme_preset(&name);
+                                            app.config.theme_preset = Some(name);
+                                            app.apply_config();
                                         }
-
-                                        app.edit_menu = Some(crate::app::EditMenu {
-                                            title: format!("Create {}", pr_suffix),
-                                            fields: vec![
-                                                ("Title".to_string(), title_val),
-                                                ("Source Branch".to_string(), source_branch_val),
-                                                (
-                                                    "Target Branch".to_string(),
-                                                    get_default_branch()
-                                                        .unwrap_or_else(|| "main".to_string()),
-                                                ),
-                                                ("Labels".to_string(), labels_val),
-                                                ("Assignees".to_string(), assignees_val),
-                                                ("Reviewers".to_string(), String::new()),
-                                                ("Milestone".to_string(), milestone_val),
-                                                (
-                                                    "Status (Draft/Ready)".to_string(),
-                                                    "Draft".to_string(),
-                                                ),
-                                                ("Description".to_string(), description_val),
-                                            ],
-                                            selected_idx: 0,
-                                            entity_iid: issue_iid,
-                                            entity_type: "new_mr".to_string(),
-                                            state: {
-                                                let mut s = ListState::default();
-                                                s.select(Some(0));
-                                                s
-                                            },
-                                            workflow_inputs: vec![],
-                                        });
                                         continue;
                                     }
 
@@ -3365,7 +3303,16 @@ async fn main() -> Result<()> {
                                     }
 
                                     if field_type == "merge_options" {
-                                        let mr_iid = selector.entity_iid;
+                                        let is_bulk_merge =
+                                            selector.entity_type == "bulk_merge_mrs";
+                                        let merge_iids = if is_bulk_merge {
+                                            let mut iids: Vec<u64> =
+                                                app.selected_mrs.iter().copied().collect();
+                                            iids.sort_unstable();
+                                            iids
+                                        } else {
+                                            vec![selector.entity_iid]
+                                        };
                                         let mut squash = false;
                                         let mut delete_branch = false;
                                         let mut merge_strategy: Option<&str> = None;
@@ -3385,39 +3332,53 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                         app.selector = None;
-                                        let client = app.gitlab_client.clone().unwrap();
+                                        let Some(client) = app.gitlab_client.clone() else {
+                                            app.show_error(
+                                                "No backend is available for merging".to_string(),
+                                            );
+                                            continue;
+                                        };
                                         let project = app.project_context.clone();
                                         let tx = events.sender();
                                         let tab = app.active_tab;
                                         tokio::spawn(async move {
-                                            match client
-                                                .merge_mr(
-                                                    &project,
-                                                    mr_iid,
-                                                    squash,
-                                                    delete_branch,
-                                                    merge_strategy,
-                                                )
-                                                .await
-                                            {
-                                                Ok(_) => {
-                                                    let _ = tx
-                                                        .send(Event::CommandCompleted(tab, Ok(())));
-                                                }
-                                                Err(e) => {
-                                                    let _ = tx.send(Event::CommandCompleted(
-                                                        tab,
-                                                        Err(e.to_string()),
-                                                    ));
+                                            let mut failures = Vec::new();
+                                            for mr_iid in merge_iids {
+                                                if let Err(e) = client
+                                                    .merge_mr(
+                                                        &project,
+                                                        mr_iid,
+                                                        squash,
+                                                        delete_branch,
+                                                        merge_strategy,
+                                                        false,
+                                                    )
+                                                    .await
+                                                {
+                                                    failures.push(format!("#{}: {}", mr_iid, e));
                                                 }
                                             }
+                                            let result = if failures.is_empty() {
+                                                Ok(())
+                                            } else {
+                                                Err(format!(
+                                                    "Merge failures: {}",
+                                                    failures.join("; ")
+                                                ))
+                                            };
+                                            let _ = tx.send(Event::CommandCompleted(tab, result));
                                         });
-                                        if let Some(pos) =
-                                            app.mrs.items.iter().position(|m| m.iid == mr_iid)
-                                        {
-                                            app.mrs.items.remove(pos);
+                                        if is_bulk_merge {
+                                            app.selected_mrs.clear();
+                                        } else {
+                                            let mr_iid = selector.entity_iid;
+                                            if let Some(pos) =
+                                                app.mrs.items.iter().position(|m| m.iid == mr_iid)
+                                            {
+                                                app.mrs.items.remove(pos);
+                                            }
+                                            app.update_filter_selection();
                                         }
-                                        app.update_filter_selection();
                                         continue;
                                     }
 
@@ -3545,6 +3506,9 @@ async fn main() -> Result<()> {
                                                         });
                                                         continue;
                                                     }
+                                                    // Edit entity: close menu, writes happen on field-level handlers
+                                                    app.edit_menu = None;
+                                                    continue;
                                                 }
                                             }
                                         }
@@ -3880,6 +3844,170 @@ async fn main() -> Result<()> {
                                         continue;
                                     }
 
+                                    if field_type == "description_template" {
+                                        let filtered_items = selector.get_filtered_items();
+                                        let mut selected_val =
+                                            selector.selected_items.iter().next().cloned();
+                                        if selected_val.is_none() && !filtered_items.is_empty() {
+                                            selected_val =
+                                                Some(filtered_items[selector.cursor_idx].clone());
+                                        }
+                                        let choice = selected_val.unwrap_or_default();
+                                        let template_type = if selector.entity_type == "new_mr" {
+                                            "mr"
+                                        } else {
+                                            "issue"
+                                        };
+                                        let mut desc_val = String::new();
+                                        if choice != "-- (blank)" {
+                                            if let Some(content) = list_templates(template_type)
+                                                .iter()
+                                                .find(|(n, _)| n == &choice)
+                                                .map(|(_, c)| c)
+                                            {
+                                                desc_val = content.clone();
+                                            }
+                                        }
+                                        if let Some(ref mut menu) = app.edit_menu {
+                                            if let Some(f) = menu.fields.iter_mut().find(|f| {
+                                                f.label == "Description"
+                                                    || f.label == "Release Notes"
+                                            }) {
+                                                f.value = desc_val;
+                                            }
+                                            if let Some(f) = menu
+                                                .fields
+                                                .iter_mut()
+                                                .find(|f| f.label == "Description Template")
+                                            {
+                                                f.value = if choice == "-- (blank)" {
+                                                    String::new()
+                                                } else {
+                                                    choice
+                                                };
+                                            }
+                                        }
+                                        app.selector = None;
+                                        continue;
+                                    }
+
+                                    if field_type == "create_mr_from_issue" {
+                                        let filtered_items = selector.get_filtered_items();
+                                        let mut selected_val =
+                                            selector.selected_items.iter().next().cloned();
+                                        if selected_val.is_none() && !filtered_items.is_empty() {
+                                            selected_val =
+                                                Some(filtered_items[selector.cursor_idx].clone());
+                                        }
+                                        if let Some(val) = selected_val {
+                                            let current_val = app
+                                                .edit_menu
+                                                .as_ref()
+                                                .and_then(|m| {
+                                                    m.fields
+                                                        .iter()
+                                                        .find(|f| f.label == "Create from Issue")
+                                                })
+                                                .map(|f| f.value.clone())
+                                                .unwrap_or_default();
+
+                                            if val == current_val {
+                                                // Deselect if it's already selected
+                                                if let Some(ref mut menu) = app.edit_menu {
+                                                    for label in [
+                                                        "Title",
+                                                        "Source Branch",
+                                                        "Assignees",
+                                                        "Milestone",
+                                                        "Labels",
+                                                        "Create from Issue",
+                                                    ] {
+                                                        if let Some(f) = menu
+                                                            .fields
+                                                            .iter_mut()
+                                                            .find(|f| f.label == label)
+                                                        {
+                                                            f.value = String::new();
+                                                        }
+                                                    }
+                                                    menu.entity_iid = 0;
+                                                }
+                                            } else {
+                                                let parsed_iid = val
+                                                    .strip_prefix('#')
+                                                    .and_then(|s| {
+                                                        s.split(|c: char| !c.is_numeric()).next()
+                                                    })
+                                                    .and_then(|s| s.parse::<u64>().ok());
+                                                if let Some(iid) = parsed_iid {
+                                                    if let Some(issue) = app
+                                                        .issues
+                                                        .items
+                                                        .iter()
+                                                        .find(|i| i.iid == iid)
+                                                    {
+                                                        let title = issue.title.clone();
+                                                        let source_branch = format!(
+                                                            "{}-{}",
+                                                            issue.iid,
+                                                            slugify(&issue.title)
+                                                        );
+                                                        let labels = if issue.labels.is_empty() {
+                                                            String::new()
+                                                        } else {
+                                                            issue.labels.join(", ")
+                                                        };
+                                                        let assignees = if issue
+                                                            .assignees
+                                                            .is_empty()
+                                                        {
+                                                            String::new()
+                                                        } else {
+                                                            issue
+                                                                .assignees
+                                                                .iter()
+                                                                .map(|a| format!("@{}", a.username))
+                                                                .collect::<Vec<_>>()
+                                                                .join(", ")
+                                                        };
+                                                        let milestone = issue
+                                                            .milestone
+                                                            .as_ref()
+                                                            .map(|m| m.title.clone())
+                                                            .unwrap_or_default();
+                                                        if let Some(ref mut menu) = app.edit_menu {
+                                                            for (label, value) in [
+                                                                ("Title", title.clone()),
+                                                                ("Source Branch", source_branch),
+                                                                ("Assignees", assignees.clone()),
+                                                                ("Milestone", milestone),
+                                                                ("Labels", labels.clone()),
+                                                            ] {
+                                                                if let Some(f) = menu
+                                                                    .fields
+                                                                    .iter_mut()
+                                                                    .find(|f| f.label == label)
+                                                                {
+                                                                    f.value = value;
+                                                                }
+                                                            }
+                                                            if let Some(f) =
+                                                                menu.fields.iter_mut().find(|f| {
+                                                                    f.label == "Create from Issue"
+                                                                })
+                                                            {
+                                                                f.value = val.clone();
+                                                            }
+                                                            menu.entity_iid = issue.iid;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        app.selector = None;
+                                        continue;
+                                    }
+
                                     let entity_type = selector.entity_type.clone();
                                     let entity_iid = selector.entity_iid;
                                     let filtered_items = selector.get_filtered_items();
@@ -3908,7 +4036,7 @@ async fn main() -> Result<()> {
                                         }
                                     }
 
-                                    if entity_iid == 0 || entity_type.starts_with("new_") {
+                                    if app.edit_menu.is_some() {
                                         // Write the values directly to the active field of app.edit_menu
                                         if let Some(ref mut menu) = app.edit_menu {
                                             let target_field_name = match field_type.as_str() {
@@ -3931,7 +4059,7 @@ async fn main() -> Result<()> {
                                                 if let Some(f) = menu
                                                     .fields
                                                     .iter_mut()
-                                                    .find(|f| f.0 == target_field_name)
+                                                    .find(|f| f.label == target_field_name)
                                                 {
                                                     let display_val = if field_type
                                                         == "confidential"
@@ -3958,7 +4086,7 @@ async fn main() -> Result<()> {
                                                         == "workflow_file"
                                                         && !display_val.is_empty();
 
-                                                    f.1 = display_val.clone();
+                                                    f.value = display_val.clone();
 
                                                     let _ = f; // release borrow before modifying fields
 
@@ -3988,16 +4116,16 @@ async fn main() -> Result<()> {
                                                                 crate::domain::workflow_inputs::parse_workflow_inputs(&yaml_path)
                                                             {
                                                                 menu.workflow_inputs = inputs.clone();
-                                                                menu.fields.retain(|(l, _)| l != "Inputs");
+                                                                menu.fields.retain(|f| f.label != "Inputs");
                                                                 let insert_pos = menu
                                                                     .fields
                                                                     .iter()
-                                                                    .position(|(l, _)| l == "Variables")
+                                                                    .position(|f| f.label == "Variables")
                                                                     .unwrap_or(menu.fields.len());
                                                                 for input in inputs.iter().rev() {
                                                                     let label = format!("Input: {}", input.name);
                                                                     let default_val = input.default.clone().unwrap_or_default();
-                                                                    menu.fields.insert(insert_pos, (label, default_val));
+                                                                    menu.fields.insert(insert_pos, crate::app::Field::text(&label, default_val));
                                                                 }
                                                             }
                                                         }
@@ -4030,13 +4158,217 @@ async fn main() -> Result<()> {
                     }
 
                     if let Some(mut menu) = app.edit_menu.take() {
+                        if menu.editing {
+                            match key_event.code {
+                                KeyCode::Esc | KeyCode::Enter => {
+                                    menu.editing = false;
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Left => {
+                                    if menu.selected_idx < menu.fields.len()
+                                        && (menu.fields[menu.selected_idx].label == "Title"
+                                            || menu.fields[menu.selected_idx].label == "Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Description"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Notes")
+                                    {
+                                        if let Some(f) = menu.fields.get(menu.selected_idx) {
+                                            if let Some((byte_idx, _)) = f.value[..menu.cursor_pos]
+                                                .char_indices()
+                                                .next_back()
+                                            {
+                                                menu.cursor_pos = byte_idx;
+                                            } else {
+                                                menu.cursor_pos = 0;
+                                            }
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Right => {
+                                    if menu.selected_idx < menu.fields.len()
+                                        && (menu.fields[menu.selected_idx].label == "Title"
+                                            || menu.fields[menu.selected_idx].label == "Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Description"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Notes")
+                                    {
+                                        if let Some(f) = menu.fields.get(menu.selected_idx) {
+                                            let char_len = f.value[menu.cursor_pos..]
+                                                .chars()
+                                                .next()
+                                                .map(|c| c.len_utf8())
+                                                .unwrap_or(0);
+                                            if char_len > 0
+                                                && menu.cursor_pos + char_len <= f.value.len()
+                                            {
+                                                menu.cursor_pos += char_len;
+                                            }
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Home => {
+                                    if menu.selected_idx < menu.fields.len()
+                                        && (menu.fields[menu.selected_idx].label == "Title"
+                                            || menu.fields[menu.selected_idx].label == "Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Description"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Notes")
+                                    {
+                                        menu.cursor_pos = 0;
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::End => {
+                                    if menu.selected_idx < menu.fields.len()
+                                        && (menu.fields[menu.selected_idx].label == "Title"
+                                            || menu.fields[menu.selected_idx].label == "Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Name"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Description"
+                                            || menu.fields[menu.selected_idx].label
+                                                == "Release Notes")
+                                    {
+                                        menu.cursor_pos =
+                                            menu.fields[menu.selected_idx].value.len();
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Backspace => {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Title"
+                                        || field_name == "Name"
+                                        || field_name == "Release Name"
+                                        || field_name == "Branch Name"
+                                        || field_name == "Description"
+                                        || field_name == "Release Notes"
+                                    {
+                                        if let Some(f) = menu.fields.get_mut(menu.selected_idx) {
+                                            if let Some((byte_idx, _)) = f.value[..menu.cursor_pos]
+                                                .char_indices()
+                                                .next_back()
+                                            {
+                                                f.value.remove(byte_idx);
+                                                menu.cursor_pos = byte_idx;
+                                            }
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Delete => {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Title"
+                                        || field_name == "Name"
+                                        || field_name == "Release Name"
+                                        || field_name == "Branch Name"
+                                        || field_name == "Description"
+                                        || field_name == "Release Notes"
+                                    {
+                                        if let Some(f) = menu.fields.get_mut(menu.selected_idx) {
+                                            if menu.cursor_pos < f.value.len() {
+                                                f.value.remove(menu.cursor_pos);
+                                            }
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                KeyCode::Char(c)
+                                    if key_event.modifiers.contains(KeyModifiers::CONTROL)
+                                        && c == 'e' =>
+                                {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Description" || field_name == "Release Notes"
+                                    {
+                                        let desc = if let Some(f) = menu.fields.iter().find(|f| {
+                                            (f.label == "Description" || f.label == "Release Notes")
+                                                && f.kind == crate::app::FieldType::Text
+                                        }) {
+                                            f.value.clone()
+                                        } else {
+                                            String::new()
+                                        };
+                                        app.edit_menu = Some(menu);
+                                        if let Some(new_desc) =
+                                            crate::editor::edit_in_editor(&desc, &mut terminal)
+                                        {
+                                            if let Some(menu) = &mut app.edit_menu {
+                                                if let Some(f) = menu.fields.iter_mut().find(|f| {
+                                                    (f.label == "Description"
+                                                        || f.label == "Release Notes")
+                                                        && f.kind == crate::app::FieldType::Text
+                                                }) {
+                                                    f.value = new_desc;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        app.edit_menu = Some(menu);
+                                    }
+                                }
+                                KeyCode::Char(c) => {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Title"
+                                        || field_name == "Name"
+                                        || field_name == "Release Name"
+                                        || field_name == "Branch Name"
+                                        || field_name == "Description"
+                                        || field_name == "Release Notes"
+                                    {
+                                        if let Some(f) = menu.fields.get_mut(menu.selected_idx) {
+                                            f.value.insert(menu.cursor_pos, c);
+                                            menu.cursor_pos += c.len_utf8();
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                }
+                                _ => {
+                                    // Disable all navigation buttons in edit mode
+                                    app.edit_menu = Some(menu);
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Navigation mode (!menu.editing):
                         match key_event.code {
                             KeyCode::Esc => {
-                                // close menu
+                                // Close the edit form and restore the zoom state
+                                // captured when the menu opened: back to PREVIEW
+                                // if entered via double-Enter, or back to NORMAL
+                                // if entered via `e`.
+                                app.details_zoomed = app.prev_details_zoomed;
+                                // Close menu (drop menu by not reassigning)
                             }
-                            KeyCode::Char('j') | KeyCode::Down => {
+                            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
                                 let is_new =
-                                    menu.entity_iid == 0 || menu.entity_type.starts_with("new_");
+                                    menu.entity_iid == 0 || menu.entity_kind.needs_submit();
                                 let max_idx = if is_new {
                                     menu.fields.len() + 1 // fields + spacer + submit
                                 } else {
@@ -4047,16 +4379,77 @@ async fn main() -> Result<()> {
                                 } else {
                                     menu.selected_idx + 1
                                 };
-                                // Skip the spacer row (index == fields.len())
+                                // Skip section headers, ReadOnly fields, Description, and spacer row.
+                                while menu.selected_idx < menu.fields.len()
+                                    && (menu.fields[menu.selected_idx].kind
+                                        == crate::app::FieldType::Section
+                                        || menu.fields[menu.selected_idx].kind
+                                            == crate::app::FieldType::ReadOnly
+                                        || menu.fields[menu.selected_idx].label == "Description"
+                                        || menu.fields[menu.selected_idx].label == "Release Notes")
+                                {
+                                    menu.selected_idx += 1;
+                                }
                                 if is_new && menu.selected_idx == menu.fields.len() {
                                     menu.selected_idx += 1;
                                 }
                                 menu.state.select(Some(menu.selected_idx));
+                                // Reset cursor for inline-editable fields
+                                if menu.selected_idx < menu.fields.len() {
+                                    let label = &menu.fields[menu.selected_idx].label;
+                                    if label == "Title"
+                                        || label == "Name"
+                                        || label == "Release Name"
+                                        || label == "Branch Name"
+                                        || label == "Description"
+                                        || label == "Release Notes"
+                                    {
+                                        menu.cursor_pos =
+                                            menu.fields[menu.selected_idx].value.len();
+                                    }
+                                }
                                 app.edit_menu = Some(menu);
                             }
-                            KeyCode::Char('k') | KeyCode::Up => {
+                            // h: jump to left pane (first non-section field)
+                            KeyCode::Char('h') | KeyCode::Left => {
+                                // Find Title or first editable (non-section, non-readonly) field
+                                let target = menu
+                                    .fields
+                                    .iter()
+                                    .position(|f| {
+                                        f.kind != crate::app::FieldType::Section
+                                            && f.kind != crate::app::FieldType::ReadOnly
+                                    })
+                                    .unwrap_or(0);
+                                menu.selected_idx = target;
+                                menu.state.select(Some(target));
+                                menu.cursor_pos = menu.fields[target].value.len();
+                                app.edit_menu = Some(menu);
+                            }
+                            // l: jump to right pane (Description field) if present
+                            KeyCode::Char('l') | KeyCode::Right => {
+                                if let Some(target) = menu.fields.iter().position(|f| {
+                                    (f.label == "Description" || f.label == "Release Notes")
+                                        && f.kind == crate::app::FieldType::Text
+                                }) {
+                                    menu.selected_idx = target;
+                                    menu.state.select(Some(target));
+                                    menu.cursor_pos = menu.fields[target].value.len();
+                                }
+                                app.edit_menu = Some(menu);
+                            }
+                            // J/K: scroll description pane
+                            KeyCode::Char('J') => {
+                                menu.desc_scroll = menu.desc_scroll.saturating_add(1);
+                                app.edit_menu = Some(menu);
+                            }
+                            KeyCode::Char('K') => {
+                                menu.desc_scroll = menu.desc_scroll.saturating_sub(1);
+                                app.edit_menu = Some(menu);
+                            }
+                            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
                                 let is_new =
-                                    menu.entity_iid == 0 || menu.entity_type.starts_with("new_");
+                                    menu.entity_iid == 0 || menu.entity_kind.needs_submit();
                                 let max_idx = if is_new {
                                     menu.fields.len() + 1
                                 } else {
@@ -4067,64 +4460,93 @@ async fn main() -> Result<()> {
                                 } else {
                                     menu.selected_idx - 1
                                 };
-                                // Skip the spacer row (index == fields.len())
+                                // Skip section headers, ReadOnly fields, and Description
+                                while menu.selected_idx < menu.fields.len()
+                                    && (menu.fields[menu.selected_idx].kind
+                                        == crate::app::FieldType::Section
+                                        || menu.fields[menu.selected_idx].kind
+                                            == crate::app::FieldType::ReadOnly
+                                        || menu.fields[menu.selected_idx].label == "Description"
+                                        || menu.fields[menu.selected_idx].label == "Release Notes")
+                                    && menu.selected_idx > 0
+                                {
+                                    menu.selected_idx -= 1;
+                                }
+                                // Skip spacer row
                                 if is_new && menu.selected_idx == menu.fields.len() {
                                     menu.selected_idx = menu.fields.len().saturating_sub(1);
                                 }
                                 menu.state.select(Some(menu.selected_idx));
+                                // Reset cursor for inline-editable fields
+                                if menu.selected_idx < menu.fields.len() {
+                                    let label = &menu.fields[menu.selected_idx].label;
+                                    if label == "Title"
+                                        || label == "Name"
+                                        || label == "Release Name"
+                                        || label == "Branch Name"
+                                        || label == "Description"
+                                        || label == "Release Notes"
+                                    {
+                                        menu.cursor_pos =
+                                            menu.fields[menu.selected_idx].value.len();
+                                    }
+                                }
                                 app.edit_menu = Some(menu);
                             }
                             KeyCode::Enter => {
                                 let entity_iid = menu.entity_iid;
-                                let entity_type = menu.entity_type.clone();
+                                let entity_type = menu.entity_kind.legacy_string();
                                 let is_new_entity =
                                     entity_iid == 0 || entity_type.starts_with("new_");
-                                let is_on_submit =
-                                    is_new_entity && menu.selected_idx == menu.fields.len() + 1;
+                                let is_on_submit = menu.selected_idx == menu.fields.len() + 1;
 
                                 if is_on_submit {
                                     if entity_type == "new_issue" {
                                         let title = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Title")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let description = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Description")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let labels = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Labels")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let assignees = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Assignees")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let milestone = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Milestone")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let due_date = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Due Date")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Due Date")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let weight = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Weight")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Weight")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         app.edit_menu = None;
@@ -4163,50 +4585,54 @@ async fn main() -> Result<()> {
                                         let title = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Title")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let source = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Source Branch")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Source Branch")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let target = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Target Branch")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Target Branch")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let labels = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Labels")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let assignees = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Assignees")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let reviewers = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Reviewers")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Reviewers")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let milestone = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Milestone")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let description = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Description")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         if !source.is_empty() {
@@ -4269,20 +4695,20 @@ async fn main() -> Result<()> {
                                         let labels = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Labels")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let assignees = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Assignees")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let milestone = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Milestone")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         if labels.is_empty()
@@ -4351,20 +4777,20 @@ async fn main() -> Result<()> {
                                         let labels = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Labels")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let assignees = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Assignees")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let milestone = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Milestone")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         if labels.is_empty()
@@ -4433,26 +4859,30 @@ async fn main() -> Result<()> {
                                         let title = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Title")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let description = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Description")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let start_date = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Start Date")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Start Date")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let due_date = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Due Date")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Due Date")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         app.edit_menu = None;
@@ -4503,52 +4933,56 @@ async fn main() -> Result<()> {
                                         let branch = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Branch / Ref")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Branch / Ref")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let mr = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Merge Request Pipeline")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Merge Request Pipeline")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let variables = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Variables")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Variables")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let inputs = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Inputs")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Inputs")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let workflow = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Workflow File")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Workflow File")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         let var_pairs = parse_key_value_pairs(&variables);
                                         // Collect per-input fields when workflow_dispatch inputs
                                         // were detected; otherwise fall back to the generic
                                         // "Inputs" field.
-                                        let per_input_fields: Vec<&(String, String)> = menu
+                                        let per_input_fields: Vec<&crate::app::Field> = menu
                                             .fields
                                             .iter()
-                                            .filter(|(k, _)| k.starts_with("Input: "))
+                                            .filter(|f| f.label.starts_with("Input: "))
                                             .collect();
                                         let input_pairs: Vec<(String, String)> =
                                             if !per_input_fields.is_empty() {
                                                 per_input_fields
                                                     .iter()
-                                                    .map(|(label, value)| {
-                                                        let name = label
+                                                    .map(|f| {
+                                                        let name = f
+                                                            .label
                                                             .strip_prefix("Input: ")
-                                                            .unwrap_or(label);
-                                                        (name.to_string(), value.trim().to_string())
+                                                            .unwrap_or(&f.label);
+                                                        (
+                                                            name.to_string(),
+                                                            f.value.trim().to_string(),
+                                                        )
                                                     })
                                                     .filter(|(_, v)| !v.is_empty())
                                                     .collect()
@@ -4590,20 +5024,23 @@ async fn main() -> Result<()> {
                                         let tag = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Tag")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Tag")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let name = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Release Name")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| f.label == "Release Name")
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
                                         let description = menu
                                             .fields
                                             .iter()
-                                            .find(|(k, _)| k == "Description")
-                                            .map(|(_, v)| v.trim().to_string())
+                                            .find(|f| {
+                                                f.label == "Release Notes"
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
                                             .unwrap_or_default();
 
                                         if !tag.is_empty() {
@@ -4638,15 +5075,572 @@ async fn main() -> Result<()> {
                                             });
                                         }
                                         continue;
+                                    } else if entity_type == "release" {
+                                        let tag = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Tag")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let name = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Release Name")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let description = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| {
+                                                f.label == "Release Notes"
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        if !tag.is_empty() {
+                                            app.edit_menu = None;
+                                            let client = app.gitlab_client.clone().unwrap();
+                                            let project = app.project_context.clone();
+                                            let tx = events.sender();
+                                            let tab = app.active_tab;
+                                            let _ = tx.send(Event::CommandStarted(format!(
+                                                "Updating Release: {}",
+                                                tag
+                                            )));
+                                            tokio::spawn(async move {
+                                                match crate::domain::releases::update_release(
+                                                    &client,
+                                                    &project,
+                                                    &tag,
+                                                    &name,
+                                                    &description,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        let _ = tx.send(Event::CommandCompleted(
+                                                            tab,
+                                                            Ok(()),
+                                                        ));
+                                                        let _ = tx.send(Event::ReleaseUpdated);
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = tx.send(Event::CommandCompleted(
+                                                            tab,
+                                                            Err(e.to_string()),
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        continue;
+                                    } else if entity_type == "issue" || entity_type == "edit_issue"
+                                    {
+                                        let title = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let description = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let labels = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let assignees = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let milestone = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let due_date = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Due Date")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let weight = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Weight")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let confidential = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Confidential")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+
+                                        app.edit_menu = None;
+                                        let original_milestone = app
+                                            .issues
+                                            .items
+                                            .iter()
+                                            .find(|i| i.iid == entity_iid)
+                                            .and_then(|i| {
+                                                i.milestone.as_ref().map(|m| m.title.clone())
+                                            });
+                                        let new_milestone =
+                                            if milestone.is_empty() || milestone == "--" {
+                                                None
+                                            } else {
+                                                Some(milestone.clone())
+                                            };
+                                        if let Some(item) = app
+                                            .issues
+                                            .items
+                                            .iter_mut()
+                                            .find(|i| i.iid == entity_iid)
+                                        {
+                                            if !title.is_empty() {
+                                                item.title = title.clone();
+                                            }
+                                            item.description = Some(description.clone());
+                                            item.milestone = new_milestone.clone().map(|t| {
+                                                crate::domain::issues::Milestone { title: t }
+                                            });
+                                        }
+
+                                        let client = app.gitlab_client.clone().unwrap();
+                                        let project = app.project_context.clone();
+                                        let tx = events.sender();
+                                        let tab = app.active_tab;
+                                        tokio::spawn(async move {
+                                            let mut last_err = None;
+                                            if !title.is_empty() {
+                                                if let Err(e) = client
+                                                    .update_issue_title(
+                                                        &project, entity_iid, &title,
+                                                    )
+                                                    .await
+                                                {
+                                                    last_err = Some(e.to_string());
+                                                }
+                                            }
+                                            if let Err(e) = client
+                                                .update_issue_description(
+                                                    &project,
+                                                    entity_iid,
+                                                    &description,
+                                                )
+                                                .await
+                                            {
+                                                last_err = Some(e.to_string());
+                                            }
+                                            if !labels.is_empty() && labels != "--" {
+                                                let add: Vec<String> = labels
+                                                    .split(',')
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                let _ = client
+                                                    .update_issue_labels(
+                                                        &project,
+                                                        entity_iid,
+                                                        &add,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                            if !assignees.is_empty() && assignees != "--" {
+                                                let add: Vec<String> = assignees
+                                                    .split(',')
+                                                    .map(|s| {
+                                                        s.trim().trim_start_matches('@').to_string()
+                                                    })
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                let _ = client
+                                                    .update_issue_assignees(
+                                                        &project,
+                                                        entity_iid,
+                                                        &add,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                            if new_milestone != original_milestone {
+                                                let milestone_val =
+                                                    new_milestone.clone().unwrap_or_default();
+                                                let _ = client
+                                                    .update_issue_milestone(
+                                                        &project,
+                                                        entity_iid,
+                                                        &milestone_val,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !due_date.is_empty() && due_date != "YYYY-MM-DD" {
+                                                let _ = client
+                                                    .update_issue_due_date(
+                                                        &project, entity_iid, &due_date,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !weight.is_empty() {
+                                                let _ = client
+                                                    .update_issue_weight(
+                                                        &project, entity_iid, &weight,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !confidential.is_empty() {
+                                                let is_conf = confidential.to_lowercase()
+                                                    == "confidential"
+                                                    || confidential.to_lowercase() == "yes";
+                                                let _ = client
+                                                    .update_issue_confidential(
+                                                        &project, entity_iid, is_conf,
+                                                    )
+                                                    .await;
+                                            }
+
+                                            if let Some(err) = last_err {
+                                                let _ =
+                                                    tx.send(Event::CommandCompleted(tab, Err(err)));
+                                            } else {
+                                                let _ =
+                                                    tx.send(Event::CommandCompleted(tab, Ok(())));
+                                            }
+                                        });
+                                        continue;
+                                    } else if entity_type == "mr" || entity_type == "edit_mr" {
+                                        let title = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let description = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let labels = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Labels")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let assignees = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Assignees")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let reviewers = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Reviewers")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let milestone = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Milestone")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let target_branch = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Target Branch")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let status_draft = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| {
+                                                f.label == "Status (Draft/Ready)"
+                                                    || f.label == "Status"
+                                            })
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+
+                                        app.edit_menu = None;
+                                        let original_milestone = app
+                                            .mrs
+                                            .items
+                                            .iter()
+                                            .find(|m| m.iid == entity_iid)
+                                            .and_then(|m| {
+                                                m.milestone.as_ref().map(|ms| ms.title.clone())
+                                            });
+                                        let new_milestone =
+                                            if milestone.is_empty() || milestone == "--" {
+                                                None
+                                            } else {
+                                                Some(milestone.clone())
+                                            };
+                                        if let Some(item) =
+                                            app.mrs.items.iter_mut().find(|m| m.iid == entity_iid)
+                                        {
+                                            if !title.is_empty() {
+                                                item.title = title.clone();
+                                            }
+                                            item.description = Some(description.clone());
+                                            item.milestone = new_milestone
+                                                .clone()
+                                                .map(|t| crate::domain::mr::Milestone { title: t });
+                                        }
+
+                                        let client = app.gitlab_client.clone().unwrap();
+                                        let project = app.project_context.clone();
+                                        let tx = events.sender();
+                                        let tab = app.active_tab;
+                                        tokio::spawn(async move {
+                                            let mut last_err = None;
+                                            if !title.is_empty() {
+                                                if let Err(e) = client
+                                                    .update_mr_title(&project, entity_iid, &title)
+                                                    .await
+                                                {
+                                                    last_err = Some(e.to_string());
+                                                }
+                                            }
+                                            if let Err(e) = client
+                                                .update_mr_description(
+                                                    &project,
+                                                    entity_iid,
+                                                    &description,
+                                                )
+                                                .await
+                                            {
+                                                last_err = Some(e.to_string());
+                                            }
+                                            if !labels.is_empty() && labels != "--" {
+                                                let add: Vec<String> = labels
+                                                    .split(',')
+                                                    .map(|s| s.trim().to_string())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                let _ = client
+                                                    .update_mr_labels(
+                                                        &project,
+                                                        entity_iid,
+                                                        &add,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                            if !assignees.is_empty() && assignees != "--" {
+                                                let add: Vec<String> = assignees
+                                                    .split(',')
+                                                    .map(|s| {
+                                                        s.trim().trim_start_matches('@').to_string()
+                                                    })
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                let _ = client
+                                                    .update_mr_assignees(
+                                                        &project,
+                                                        entity_iid,
+                                                        &add,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                            if !reviewers.is_empty() && reviewers != "--" {
+                                                let add: Vec<String> = reviewers
+                                                    .split(',')
+                                                    .map(|s| {
+                                                        s.trim().trim_start_matches('@').to_string()
+                                                    })
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                let _ = client
+                                                    .update_mr_reviewers(
+                                                        &project,
+                                                        entity_iid,
+                                                        &add,
+                                                        &[],
+                                                    )
+                                                    .await;
+                                            }
+                                            if new_milestone != original_milestone {
+                                                let milestone_val =
+                                                    new_milestone.clone().unwrap_or_default();
+                                                let _ = client
+                                                    .update_mr_milestone(
+                                                        &project,
+                                                        entity_iid,
+                                                        &milestone_val,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !target_branch.is_empty() {
+                                                let _ = client
+                                                    .update_mr_target_branch(
+                                                        &project,
+                                                        entity_iid,
+                                                        &target_branch,
+                                                    )
+                                                    .await;
+                                            }
+                                            if !status_draft.is_empty() {
+                                                let is_draft =
+                                                    status_draft.to_lowercase() == "draft";
+                                                let _ = client
+                                                    .toggle_mr_draft(&project, entity_iid, is_draft)
+                                                    .await;
+                                            }
+
+                                            if let Some(err) = last_err {
+                                                let _ =
+                                                    tx.send(Event::CommandCompleted(tab, Err(err)));
+                                            } else {
+                                                let _ =
+                                                    tx.send(Event::CommandCompleted(tab, Ok(())));
+                                            }
+                                        });
+                                        continue;
+                                    } else if entity_type == "milestone"
+                                        || entity_type == "edit_milestone"
+                                    {
+                                        let title = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Title")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let description = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            })
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let start_date = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Start Date")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+                                        let due_date = menu
+                                            .fields
+                                            .iter()
+                                            .find(|f| f.label == "Due Date")
+                                            .map(|f| f.value.trim().to_string())
+                                            .unwrap_or_default();
+
+                                        app.edit_menu = None;
+                                        let client = app.gitlab_client.clone().unwrap();
+                                        let project = app.project_context.clone();
+                                        let tx = events.sender();
+                                        let tab = app.active_tab;
+                                        tokio::spawn(async move {
+                                            let sd = if start_date.is_empty()
+                                                || start_date == "YYYY-MM-DD"
+                                                || start_date == "Set"
+                                            {
+                                                None
+                                            } else {
+                                                Some(start_date.as_str())
+                                            };
+                                            let dd = if due_date.is_empty()
+                                                || due_date == "YYYY-MM-DD"
+                                                || due_date == "Set"
+                                            {
+                                                None
+                                            } else {
+                                                Some(due_date.as_str())
+                                            };
+                                            match client
+                                                .update_milestone(
+                                                    &project,
+                                                    entity_iid,
+                                                    &title,
+                                                    &description,
+                                                    sd,
+                                                    dd,
+                                                )
+                                                .await
+                                            {
+                                                Ok(_) => {
+                                                    let _ = tx
+                                                        .send(Event::CommandCompleted(tab, Ok(())));
+                                                    let _ = tx.send(Event::MilestoneUpdated);
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(Event::CommandCompleted(
+                                                        tab,
+                                                        Err(e.to_string()),
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                        continue;
                                     }
                                 }
 
-                                // Not on submit — act on the currently selected field
+                                // Not on submit — act on the currently selected field.
+                                // Non-editable fields (ReadOnly / Section) and the
+                                // spacer row are no-ops: pressing Enter on them must
+                                // never crash and must never open an editor.
+                                if menu.selected_idx < menu.fields.len() {
+                                    let f = &menu.fields[menu.selected_idx];
+                                    if f.kind == crate::app::FieldType::ReadOnly
+                                        || f.kind == crate::app::FieldType::Section
+                                    {
+                                        app.edit_menu = Some(menu);
+                                        continue;
+                                    }
+                                } else if menu.selected_idx != menu.fields.len() + 1 {
+                                    // Spacer row between fields and submit.
+                                    app.edit_menu = Some(menu);
+                                    continue;
+                                }
+
                                 let field_name = if menu.selected_idx < menu.fields.len() {
-                                    menu.fields[menu.selected_idx].0.clone()
+                                    menu.fields[menu.selected_idx].label.clone()
                                 } else {
                                     String::new()
                                 };
+
+                                // Title / Branch Name / Description: Enter toggles inline edit mode
+                                if field_name == "Title"
+                                    || field_name == "Name"
+                                    || field_name == "Release Name"
+                                    || field_name == "Branch Name"
+                                    || field_name == "Description"
+                                    || field_name == "Release Notes"
+                                {
+                                    if menu.editing {
+                                        menu.editing = false;
+                                    } else {
+                                        menu.editing = true;
+                                        if let Some(f) = menu.fields.get(menu.selected_idx) {
+                                            menu.cursor_pos = f.value.len();
+                                        }
+                                    }
+                                    app.edit_menu = Some(menu);
+                                    continue;
+                                }
 
                                 if field_name == "Labels"
                                     || field_name == "Assignees"
@@ -4660,6 +5654,8 @@ async fn main() -> Result<()> {
                                     || field_name == "Branch / Ref"
                                     || field_name == "Workflow File"
                                     || field_name == "Tag"
+                                    || field_name == "Create from Issue"
+                                    || field_name == "Description Template"
                                     || field_name.starts_with("Input: ")
                                 {
                                     let mut current_set = std::collections::HashSet::new();
@@ -4674,6 +5670,9 @@ async fn main() -> Result<()> {
                                         "Source Branch" => "source_branch",
                                         "Target Branch" => "target_branch",
                                         "Branch / Ref" => "pipeline_branch",
+                                        "Create From" => "create_from",
+                                        "Create from Issue" => "create_mr_from_issue",
+                                        "Description Template" => "description_template",
                                         "Workflow File" => "workflow_file",
                                         "Tag" => "tag",
                                         _ => "",
@@ -4697,7 +5696,7 @@ async fn main() -> Result<()> {
                                             entity_iid == 0 || entity_type.starts_with("new_");
                                         if is_new_entity {
                                             let current_val =
-                                                menu.fields[menu.selected_idx].1.clone();
+                                                menu.fields[menu.selected_idx].value.clone();
                                             if !current_val.is_empty() {
                                                 current_set.insert(current_val);
                                             } else {
@@ -4719,7 +5718,7 @@ async fn main() -> Result<()> {
                                             entity_iid == 0 || entity_type.starts_with("new_");
                                         if is_new_entity {
                                             let current_val =
-                                                menu.fields[menu.selected_idx].1.clone();
+                                                menu.fields[menu.selected_idx].value.clone();
                                             if !current_val.is_empty() {
                                                 current_set.insert(current_val);
                                             } else {
@@ -4738,19 +5737,18 @@ async fn main() -> Result<()> {
                                             is_loading = false;
                                         }
                                     } else if field_type == "milestone" {
-                                        let mut ms_items = vec!["None".to_string()];
-                                        ms_items.extend(
-                                            app.milestones
-                                                .items
-                                                .iter()
-                                                .map(|m| m.title.clone())
-                                                .filter(|t| t != "None"),
-                                        );
-                                        all_items = ms_items;
+                                        all_items = app
+                                            .milestones
+                                            .items
+                                            .iter()
+                                            .map(|m| m.title.clone())
+                                            .filter(|t| t != "--")
+                                            .collect();
                                         is_loading = false;
                                     } else if field_type == "source_branch"
                                         || field_type == "target_branch"
                                         || field_type == "pipeline_branch"
+                                        || field_type == "create_from"
                                     {
                                         let branch_names: Vec<String> = app
                                             .branches
@@ -4760,7 +5758,7 @@ async fn main() -> Result<()> {
                                             .collect();
                                         if field_type == "pipeline_branch" {
                                             let current_val =
-                                                menu.fields[menu.selected_idx].1.clone();
+                                                menu.fields[menu.selected_idx].value.clone();
                                             if !current_val.is_empty() {
                                                 current_set.insert(current_val);
                                             }
@@ -4773,7 +5771,8 @@ async fn main() -> Result<()> {
                                         all_items = get_workflow_files(app.is_github());
                                         is_loading = false;
                                         // Pre-select any already-typed value
-                                        let current_val = menu.fields[menu.selected_idx].1.clone();
+                                        let current_val =
+                                            menu.fields[menu.selected_idx].value.clone();
                                         if !current_val.is_empty() {
                                             current_set.insert(current_val);
                                         }
@@ -4800,7 +5799,8 @@ async fn main() -> Result<()> {
                                             }
                                             is_loading = false;
                                         }
-                                        let current_val = menu.fields[menu.selected_idx].1.clone();
+                                        let current_val =
+                                            menu.fields[menu.selected_idx].value.clone();
                                         if !current_val.is_empty() {
                                             current_set.insert(current_val);
                                         }
@@ -4829,14 +5829,39 @@ async fn main() -> Result<()> {
                                         tags.sort();
                                         all_items = tags;
                                         is_loading = false;
-                                        let current_val = menu.fields[menu.selected_idx].1.clone();
+                                        let current_val =
+                                            menu.fields[menu.selected_idx].value.clone();
                                         if !current_val.is_empty() {
                                             current_set.insert(current_val);
                                         }
+                                    } else if field_type == "create_mr_from_issue" {
+                                        let issues: Vec<String> = app
+                                            .issues
+                                            .items
+                                            .iter()
+                                            .filter(|i| i.state == "opened" || i.state == "open")
+                                            .map(|i| format!("#{} {}", i.iid, i.title))
+                                            .collect();
+                                        all_items = issues;
+                                        is_loading = false;
+                                    } else if field_type == "description_template" {
+                                        let template_type = if entity_type == "new_mr" {
+                                            "mr"
+                                        } else {
+                                            "issue"
+                                        };
+                                        let templates = list_templates(template_type);
+                                        let template_names: Vec<String> =
+                                            std::iter::once("-- (blank)".to_string())
+                                                .chain(templates.iter().map(|(n, _)| n.clone()))
+                                                .collect();
+                                        all_items = template_names;
+                                        is_loading = false;
                                     }
 
                                     if entity_iid == 0 || entity_type.starts_with("new_") {
-                                        let current_val = menu.fields[menu.selected_idx].1.clone();
+                                        let current_val =
+                                            menu.fields[menu.selected_idx].value.clone();
                                         if !current_val.is_empty()
                                             && field_type != "draft_status"
                                             && field_type != "mr_pipeline"
@@ -4993,9 +6018,10 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
 
-                                if field_name == "Description" {
+                                if field_name == "Description" || field_name == "Release Notes" {
+                                    // For new entities with empty description, show template selector
                                     if entity_iid == 0 || entity_type.starts_with("new_") {
-                                        let raw_val = menu.fields[menu.selected_idx].1.clone();
+                                        let raw_val = menu.fields[menu.selected_idx].value.clone();
                                         if raw_val.trim().is_empty() {
                                             let template_type = if entity_type == "new_mr" {
                                                 "mr"
@@ -5005,7 +6031,7 @@ async fn main() -> Result<()> {
                                             let templates = list_templates(template_type);
                                             if !templates.is_empty() {
                                                 let template_names: Vec<String> =
-                                                    std::iter::once("None (blank)".to_string())
+                                                    std::iter::once("-- (blank)".to_string())
                                                         .chain(
                                                             templates
                                                                 .iter()
@@ -5053,62 +6079,7 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                     }
-                                    let current_val = if entity_iid == 0
-                                        || entity_type.starts_with("new_")
-                                    {
-                                        let raw_val = menu.fields[menu.selected_idx].1.clone();
-                                        if raw_val.trim().is_empty() {
-                                            let template_type = if entity_type == "new_mr" {
-                                                "mr"
-                                            } else {
-                                                "issue"
-                                            };
-                                            get_default_template(template_type).unwrap_or_default()
-                                        } else {
-                                            raw_val
-                                        }
-                                    } else {
-                                        if entity_type == "issue" {
-                                            app.issues
-                                                .items
-                                                .iter()
-                                                .find(|i| i.iid == entity_iid)
-                                                .and_then(|i| i.description.clone())
-                                                .unwrap_or_default()
-                                        } else if entity_type == "milestone" {
-                                            app.milestones
-                                                .items
-                                                .iter()
-                                                .find(|m| m.iid == entity_iid)
-                                                .and_then(|m| m.description.clone())
-                                                .unwrap_or_default()
-                                        } else {
-                                            app.mrs
-                                                .items
-                                                .iter()
-                                                .find(|m| m.iid == entity_iid)
-                                                .and_then(|m| m.description.clone())
-                                                .unwrap_or_default()
-                                        }
-                                    };
-                                    let action =
-                                        if entity_iid == 0 || entity_type.starts_with("new_") {
-                                            crate::app::TextInputAction::EditNewField {
-                                                field_idx: menu.selected_idx,
-                                            }
-                                        } else {
-                                            crate::app::TextInputAction::EditField {
-                                                entity_iid,
-                                                entity_type: entity_type.clone(),
-                                                field_type: "description".to_string(),
-                                            }
-                                        };
-                                    app.text_input = Some(crate::app::TextInput {
-                                        title: " Edit Description ".to_string(),
-                                        value: current_val.clone(),
-                                        cursor_idx: current_val.len(),
-                                        action,
-                                    });
+                                    // Otherwise inline editing handles Description — Enter does nothing
                                     app.edit_menu = Some(menu);
                                     continue;
                                 }
@@ -5116,7 +6087,7 @@ async fn main() -> Result<()> {
                                 if field_name == "Due Date" || field_name == "Start Date" {
                                     let current_val =
                                         if entity_iid == 0 || entity_type.starts_with("new_") {
-                                            menu.fields[menu.selected_idx].1.clone()
+                                            menu.fields[menu.selected_idx].value.clone()
                                         } else {
                                             if entity_type == "issue" {
                                                 app.issues
@@ -5143,19 +6114,20 @@ async fn main() -> Result<()> {
                                             }
                                         };
                                     let action =
-                                        if entity_iid == 0 || entity_type.starts_with("new_") {
-                                            crate::app::DatePickerAction::EditNewField {
-                                                field_idx: menu.selected_idx,
-                                            }
-                                        } else {
+                                        if entity_iid != 0 && !entity_type.starts_with("new_") {
+                                            let ft = match field_name.as_str() {
+                                                "Due Date" => "due_date",
+                                                "Start Date" => "start_date",
+                                                _ => "",
+                                            };
                                             crate::app::DatePickerAction::EditField {
                                                 entity_iid,
                                                 entity_type: entity_type.clone(),
-                                                field_type: if field_name == "Start Date" {
-                                                    "start_date".to_string()
-                                                } else {
-                                                    "due_date".to_string()
-                                                },
+                                                field_type: ft.to_string(),
+                                            }
+                                        } else {
+                                            crate::app::DatePickerAction::EditNewField {
+                                                field_idx: menu.selected_idx,
                                             }
                                         };
                                     app.date_picker = Some(crate::app::DatePicker::new(
@@ -5167,15 +6139,14 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
 
-                                if field_name == "Title"
-                                    || field_name == "Weight"
+                                if field_name == "Weight"
                                     || field_name == "Variables"
                                     || field_name == "Inputs"
                                     || field_name == "Release Name"
                                 {
                                     let current_val =
                                         if entity_iid == 0 || entity_type.starts_with("new_") {
-                                            menu.fields[menu.selected_idx].1.clone()
+                                            menu.fields[menu.selected_idx].value.clone()
                                         } else {
                                             let field_type = match field_name.as_str() {
                                                 "Title" => "title",
@@ -5234,30 +6205,9 @@ async fn main() -> Result<()> {
                                             }
                                         };
 
-                                    let action =
-                                        if entity_iid == 0 || entity_type.starts_with("new_") {
-                                            crate::app::TextInputAction::EditNewField {
-                                                field_idx: menu.selected_idx,
-                                            }
-                                        } else {
-                                            let field_type = match field_name.as_str() {
-                                                "Title" => "title",
-                                                "Target Branch" => "target_branch",
-                                                "Weight" => "weight",
-                                                "Release Name" => "release_name",
-                                                "Tag" => "tag",
-                                                _ => "",
-                                            };
-                                            crate::app::TextInputAction::EditField {
-                                                entity_iid,
-                                                entity_type: entity_type.clone(),
-                                                field_type: if field_name.starts_with("Input: ") {
-                                                    field_name.clone()
-                                                } else {
-                                                    field_type.to_string()
-                                                },
-                                            }
-                                        };
+                                    let action = crate::app::TextInputAction::EditNewField {
+                                        field_idx: menu.selected_idx,
+                                    };
 
                                     app.text_input = Some(crate::app::TextInput {
                                         title: format!("Edit {}", field_name),
@@ -5269,6 +6219,93 @@ async fn main() -> Result<()> {
                                     app.edit_menu = Some(menu);
                                     continue;
                                 }
+                            }
+                            KeyCode::Backspace => {
+                                if menu.editing {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Title"
+                                        || field_name == "Name"
+                                        || field_name == "Release Name"
+                                        || field_name == "Branch Name"
+                                        || field_name == "Description"
+                                        || field_name == "Release Notes"
+                                    {
+                                        if let Some(f) = menu.fields.get_mut(menu.selected_idx) {
+                                            if let Some((byte_idx, _)) = f.value[..menu.cursor_pos]
+                                                .char_indices()
+                                                .next_back()
+                                            {
+                                                f.value.remove(byte_idx);
+                                                menu.cursor_pos = byte_idx;
+                                            }
+                                        }
+                                    }
+                                }
+                                app.edit_menu = Some(menu);
+                            }
+                            KeyCode::Char(c)
+                                if key_event.modifiers.contains(KeyModifiers::CONTROL)
+                                    && c == 'e' =>
+                            {
+                                let field_name = if menu.selected_idx < menu.fields.len() {
+                                    menu.fields[menu.selected_idx].label.clone()
+                                } else {
+                                    String::new()
+                                };
+                                if field_name == "Description" || field_name == "Release Notes" {
+                                    let entity_iid = menu.entity_iid;
+                                    let entity_type = menu.entity_kind.legacy_string();
+                                    let desc = if let Some(f) = menu.fields.iter().find(|f| {
+                                        (f.label == "Description" || f.label == "Release Notes")
+                                            && f.kind == crate::app::FieldType::Text
+                                    }) {
+                                        f.value.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    app.edit_menu = Some(menu);
+                                    if let Some(new_desc) =
+                                        crate::editor::edit_in_editor(&desc, &mut terminal)
+                                    {
+                                        if let Some(menu) = &mut app.edit_menu {
+                                            if let Some(f) = menu.fields.iter_mut().find(|f| {
+                                                (f.label == "Description"
+                                                    || f.label == "Release Notes")
+                                                    && f.kind == crate::app::FieldType::Text
+                                            }) {
+                                                f.value = new_desc;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    app.edit_menu = Some(menu);
+                                }
+                            }
+                            KeyCode::Char(c) => {
+                                if menu.editing {
+                                    let field_name = if menu.selected_idx < menu.fields.len() {
+                                        menu.fields[menu.selected_idx].label.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    if field_name == "Title"
+                                        || field_name == "Name"
+                                        || field_name == "Release Name"
+                                        || field_name == "Branch Name"
+                                        || field_name == "Description"
+                                        || field_name == "Release Notes"
+                                    {
+                                        if let Some(f) = menu.fields.get_mut(menu.selected_idx) {
+                                            f.value.insert(menu.cursor_pos, c);
+                                            menu.cursor_pos += c.len_utf8();
+                                        }
+                                    }
+                                }
+                                app.edit_menu = Some(menu);
                             }
                             _ => {
                                 app.edit_menu = Some(menu);
@@ -5295,10 +6332,12 @@ async fn main() -> Result<()> {
                                     diff_view.file_tree_visible = true;
                                 } else {
                                     if !app.draft_comments.is_empty() {
-                                        app.confirm_popup =
-                                            Some(crate::app::ConfirmAction::SubmitReview(
+                                        app.submit_dialog = Some(crate::app::SubmitDialog::build(
+                                            crate::app::ConfirmAction::SubmitReview(
                                                 diff_view.mr_iid,
-                                            ));
+                                            ),
+                                            &app,
+                                        ));
                                     } else {
                                         app.diff_view = None;
                                         continue;
@@ -5330,7 +6369,7 @@ async fn main() -> Result<()> {
                             // --- Search input mode (real-time) ---
                             _ if diff_view.search_active => {
                                 match key_event.code {
-                                    KeyCode::Enter => {
+                                    KeyCode::Esc => {
                                         diff_view.search_active = false;
                                     }
                                     KeyCode::Backspace => {
@@ -5359,10 +6398,12 @@ async fn main() -> Result<()> {
                                         diff_view.search_active = false;
                                     }
                                     if !app.draft_comments.is_empty() {
-                                        app.confirm_popup =
-                                            Some(crate::app::ConfirmAction::SubmitReview(
+                                        app.submit_dialog = Some(crate::app::SubmitDialog::build(
+                                            crate::app::ConfirmAction::SubmitReview(
                                                 diff_view.mr_iid,
-                                            ));
+                                            ),
+                                            &app,
+                                        ));
                                     } else {
                                         app.diff_view = None;
                                         continue;
@@ -5438,6 +6479,51 @@ async fn main() -> Result<()> {
                                 if diff_view.focus_on_files {
                                     diff_view.expand_all();
                                 }
+                                app.diff_view = Some(diff_view);
+                            }
+                            KeyCode::Char('m') => {
+                                // From the diff pane, mark whatever is under the
+                                // cursor rather than a stale tree selection.
+                                if !diff_view.focus_on_files {
+                                    diff_view.update_selected_file_from_cursor();
+                                }
+                                let target = {
+                                    let paths = diff_view.selected_file_paths();
+                                    if paths.len() == 1 {
+                                        paths[0].clone()
+                                    } else {
+                                        format!("{} files", paths.len())
+                                    }
+                                };
+                                if let Some((_, marked)) = diff_view.toggle_reviewed() {
+                                    app.store_reviewed_files_for_mr(
+                                        diff_view.mr_iid,
+                                        &diff_view.reviewed_files,
+                                    );
+                                    crate::utils::cache::save_cache(
+                                        &app.project_context,
+                                        &app.project_cache,
+                                    );
+                                    let (reviewed, total) = diff_view.review_progress();
+                                    app.status_message = Some(format!(
+                                        "{} {} ({}/{} reviewed)",
+                                        if marked { "Reviewed" } else { "Unmarked" },
+                                        target,
+                                        reviewed,
+                                        total
+                                    ));
+                                }
+                                app.diff_view = Some(diff_view);
+                            }
+                            KeyCode::Char('M') => {
+                                let hidden = diff_view.toggle_hide_reviewed();
+                                app.hide_reviewed_files = hidden;
+                                let (reviewed, total) = diff_view.review_progress();
+                                app.status_message = Some(if hidden {
+                                    format!("Hiding {} reviewed file(s)", reviewed)
+                                } else {
+                                    format!("Showing all {} file(s)", total)
+                                });
                                 app.diff_view = Some(diff_view);
                             }
                             KeyCode::Char('[') => {
@@ -6110,10 +7196,9 @@ async fn main() -> Result<()> {
                         let group_end = cols_end + group_cols.len();
                         let order_end = group_end + 2;
                         let page_size_idx = order_end;
-                        let theme_start = page_size_idx + 1;
-                        let themes = crate::config::all_theme_presets();
-                        let theme_end = theme_start + themes.len();
-                        let max_idx = theme_end; // Save button is at index theme_end
+                        let theme_idx = page_size_idx + 1;
+                        let save_idx = theme_idx + 1;
+                        let max_idx = save_idx; // Save button is the last row
 
                         match key_event.code {
                             KeyCode::Char(c)
@@ -6145,13 +7230,15 @@ async fn main() -> Result<()> {
                                     idx if idx < cols_end => cols_end,
                                     idx if idx < group_end => group_end,
                                     idx if idx < order_end => page_size_idx,
-                                    idx if idx == page_size_idx => theme_start,
+                                    idx if idx == page_size_idx => theme_idx,
                                     _ => 0,
                                 };
                             }
                             KeyCode::Char('K') => {
                                 app.column_checklist_idx = match app.column_checklist_idx {
-                                    idx if idx >= theme_start => page_size_idx,
+                                    idx if idx == save_idx => save_idx - 1,
+                                    idx if idx == theme_idx => page_size_idx,
+                                    idx if idx > theme_idx => theme_idx,
                                     idx if idx == page_size_idx => order_end,
                                     idx if idx >= group_end => 0,
                                     _ => order_end,
@@ -6196,11 +7283,27 @@ async fn main() -> Result<()> {
                                 } else if idx == page_size_idx {
                                     app.editing_page_size = true;
                                     app.page_size_input = app.page_size.to_string();
-                                } else if idx < theme_end {
-                                    let theme_idx = idx - theme_start;
-                                    if let Some(name) = themes.get(theme_idx) {
-                                        crate::config::set_theme_preset(name);
-                                        app.config.theme_preset = Some(name.to_string());
+                                } else if idx == theme_idx {
+                                    let theme_list = crate::config::all_theme_presets();
+                                    if !theme_list.is_empty() {
+                                        app.selector = Some(crate::app::Selector {
+                                            title: " Select Theme ".to_string(),
+                                            all_items: theme_list,
+                                            selected_items: std::collections::HashSet::new(),
+                                            cursor_idx: 0,
+                                            search_query: String::new(),
+                                            is_filtering: false,
+                                            is_loading: false,
+                                            entity_iid: 0,
+                                            entity_type: "theme_selector".to_string(),
+                                            field_type: "theme_selector".to_string(),
+                                            multi_select: false,
+                                            state: {
+                                                let mut s = ListState::default();
+                                                s.select(Some(0));
+                                                s
+                                            },
+                                        });
                                     }
                                 }
                                 if let Some(client) = app.gitlab_client.clone() {
@@ -6288,19 +7391,71 @@ async fn main() -> Result<()> {
                                 } else if idx == page_size_idx {
                                     app.editing_page_size = true;
                                     app.page_size_input = app.page_size.to_string();
-                                } else if idx < theme_end {
-                                    let theme_idx = idx - theme_start;
-                                    if let Some(name) = themes.get(theme_idx) {
-                                        crate::config::set_theme_preset(name);
-                                        app.config.theme_preset = Some(name.to_string());
+                                } else if idx == theme_idx {
+                                    let theme_list = crate::config::all_theme_presets();
+                                    if !theme_list.is_empty() {
+                                        app.selector = Some(crate::app::Selector {
+                                            title: " Select Theme ".to_string(),
+                                            all_items: theme_list,
+                                            selected_items: std::collections::HashSet::new(),
+                                            cursor_idx: 0,
+                                            search_query: String::new(),
+                                            is_filtering: false,
+                                            is_loading: false,
+                                            entity_iid: 0,
+                                            entity_type: "theme_selector".to_string(),
+                                            field_type: "theme_selector".to_string(),
+                                            multi_select: false,
+                                            state: {
+                                                let mut s = ListState::default();
+                                                s.select(Some(0));
+                                                s
+                                            },
+                                        });
                                     }
-                                } else if idx == theme_end {
+                                } else if idx == save_idx {
                                     app.save_menu_open = true;
                                     app.save_menu_selection = Some(SaveMenu::Local);
                                 }
                             }
                             _ => {}
                         }
+                        continue;
+                    }
+
+                    if app.job_trace_searching {
+                        match key_event.code {
+                            KeyCode::Enter | KeyCode::Esc => {
+                                app.job_trace_searching = false;
+                            }
+                            KeyCode::Backspace => {
+                                app.job_trace_search_query.pop();
+                            }
+                            KeyCode::Char(c) => {
+                                app.job_trace_search_query.push(c);
+                            }
+                            _ => {}
+                        }
+                        if !app.job_trace_search_query.is_empty() {
+                            let query = app.job_trace_search_query.to_lowercase();
+                            if let Some(trace) = &app.job_trace {
+                                if let Some(line) = trace
+                                    .lines()
+                                    .position(|line| line.to_lowercase().contains(&query))
+                                {
+                                    app.detail_scroll = line as u16;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if app.active_tab == app::Tab::Jobs
+                        && app.job_trace.is_some()
+                        && keybinding_matches(&app.config.keybindings.jobs.trace_search, &key_event)
+                    {
+                        app.job_trace_search_query.clear();
+                        app.job_trace_searching = true;
                         continue;
                     }
 

@@ -1,6 +1,6 @@
 use crate::app::{App, Tab};
 use crate::config::THEME;
-use crate::utils::format::{format_ref, render_markdown, time_ago, truncate};
+use crate::utils::format::{format_ref, time_ago, truncate};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Rect},
@@ -29,24 +29,28 @@ pub(crate) fn render_tab_issues(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     if app.issues.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
             Paragraph::new(format!("\n\n {} Loading issues...", icons.label_loading))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
-            Paragraph::new("Select an item to view details...")
+            Paragraph::new("Select an item to view preview...")
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -88,13 +92,11 @@ pub(crate) fn render_tab_issues(
                 (
                     format!("{} OPEN", icons.state_open),
                     Style::default()
-                        .fg(THEME.read().unwrap().green)
+                        .fg(theme.green)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().green_bg
+                            theme.green_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -102,13 +104,11 @@ pub(crate) fn render_tab_issues(
                 (
                     format!("{} CLOSED", icons.state_closed),
                     Style::default()
-                        .fg(THEME.read().unwrap().red)
+                        .fg(theme.red)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().red_bg
+                            theme.red_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -120,7 +120,7 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -140,7 +140,7 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -159,7 +159,7 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
@@ -184,7 +184,7 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().yellow),
+                    Style::default().fg(theme.yellow),
                     Alignment::Left,
                 ));
             }
@@ -195,7 +195,7 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().yellow),
+                    Style::default().fg(theme.yellow),
                     Alignment::Left,
                 ));
             }
@@ -206,22 +206,31 @@ pub(crate) fn render_tab_issues(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_selected {
                 Style::default().bg(THEME.read().unwrap().highlight_bg)
-            } else if is_checked {
-                Style::default().bg(THEME.read().unwrap().checked_bg)
             } else {
                 Style::default()
             };
+            // yazi-style leftmost selection bar: a 1-wide colored stripe on
+            // selected rows instead of highlighting the whole row.
+            let bar_cell = Cell::from(" ").style(if is_checked {
+                Style::default().bg(THEME.read().unwrap().checked_bg)
+            } else {
+                Style::default()
+            });
+            cells.insert(0, bar_cell);
             Row::new(cells).style(row_style).height(1)
         });
 
         let mut header_cells = Vec::new();
         let mut widths = Vec::new();
+
+        header_cells.push(Cell::from(""));
+        widths.push(Constraint::Length(1));
 
         if app.is_column_visible(Tab::Issues, "ID") {
             header_cells.push(Cell::from("ID"));
@@ -269,194 +278,41 @@ pub(crate) fn render_tab_issues(
         f.render_stateful_widget(table, content_area, &mut app.issues.state);
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(THEME.read().unwrap().border))
-            .title(format!(" {} Details ", icons.label_details))
+            .border_style(Style::default().fg(theme.border))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             );
         let selected_issue_idx = app.issues.state.selected();
         if let Some(selected) = selected_issue_idx {
             if let Some(issue) = filtered_issues.get(selected) {
-                let milestone = issue
-                    .milestone
-                    .as_ref()
-                    .map(|m| m.title.as_str())
-                    .unwrap_or("None");
-                let assignees = if issue.assignees.is_empty() {
-                    "None".to_string()
-                } else {
-                    issue
-                        .assignees
-                        .iter()
-                        .map(|a| format!("@{}", a.username))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Title:     ",
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        &issue.title,
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(""));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Author:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("@{}", issue.author.username),
-                        Style::default().fg(THEME.read().unwrap().blue),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Assignees: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(assignees, Style::default().fg(THEME.read().unwrap().blue)),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Milestone: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(milestone, Style::default().fg(THEME.read().unwrap().purple)),
-                ]));
-                if let Some(due) = &issue.due_date {
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Due Date:  ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(due, Style::default().fg(THEME.read().unwrap().yellow)),
-                    ]));
-                }
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "State:     ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        if issue.state == "opened" {
-                            "OPEN"
-                        } else {
-                            "CLOSED"
-                        },
-                        Style::default()
-                            .fg(if issue.state == "opened" {
-                                THEME.read().unwrap().green
-                            } else {
-                                THEME.read().unwrap().red
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Updated:   ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        time_ago(&issue.updated_at),
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                text.push(Line::from(""));
-                let mut label_spans = vec![Span::styled(
-                    "Labels:    ",
-                    Style::default().fg(THEME.read().unwrap().text_muted),
-                )];
-                if issue.labels.is_empty() {
-                    label_spans.push(Span::styled(
-                        "None",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ));
-                } else {
-                    for (idx, label) in issue.labels.iter().enumerate() {
-                        if idx > 0 {
-                            label_spans.push(Span::styled(
-                                ", ",
-                                Style::default().fg(THEME.read().unwrap().text_normal),
-                            ));
-                        }
-                        let label_color = super::helpers::get_label_color(label, &app.label_colors);
-                        label_spans.push(Span::styled(
-                            label,
-                            Style::default()
-                                .fg(label_color)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                }
-                text.push(Line::from(label_spans));
-                if let Some(desc) = &issue.description {
-                    if !desc.trim().is_empty() {
-                        text.push(Line::from(""));
-                        text.push(Line::from(vec![Span::styled(
-                            "Description:",
-                            Style::default()
-                                .fg(THEME.read().unwrap().header_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )]));
-                        text.extend(render_markdown(desc));
-                    }
-                }
-
-                let viewport_height = detail_rect.height.saturating_sub(2) as usize;
-                let content_length = text.len();
-                let max_scroll = content_length.saturating_sub(viewport_height) as u16;
-                app.detail_scroll = app.detail_scroll.min(max_scroll);
-
-                let title_suffix = if content_length > viewport_height {
-                    let percent = (app.detail_scroll as usize * 100) / max_scroll.max(1) as usize;
-                    format!(" [Shift+J/K | {}%] ", percent.min(100))
-                } else {
-                    String::new()
-                };
-
-                let preview_block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(THEME.read().unwrap().border))
-                    .title(format!(" Details{} ", title_suffix))
-                    .title_style(
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::BOLD),
-                    );
-
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true })
-                        .scroll((app.detail_scroll, 0)),
+                let is_github = app.is_github();
+                let doc = crate::entity_editor::build_issue_document(issue, is_github);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_merge_requests(
     f: &mut Frame,
     app: &mut App,
@@ -466,6 +322,10 @@ pub(crate) fn render_tab_merge_requests(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     if app.mrs.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
@@ -475,18 +335,18 @@ pub(crate) fn render_tab_merge_requests(
             ))
             .alignment(Alignment::Center)
             .block(main_block.clone())
-            .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+            .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
-            Paragraph::new("Select an item to view details...")
+            Paragraph::new("Select an item to view preview...")
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -540,13 +400,11 @@ pub(crate) fn render_tab_merge_requests(
                 (
                     format!("{} OPEN", icons.state_open),
                     Style::default()
-                        .fg(THEME.read().unwrap().green)
+                        .fg(theme.green)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().green_bg
+                            theme.green_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -554,13 +412,11 @@ pub(crate) fn render_tab_merge_requests(
                 (
                     format!("{} MERGED", icons.state_merged),
                     Style::default()
-                        .fg(THEME.read().unwrap().purple)
+                        .fg(theme.purple)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().purple_bg
+                            theme.purple_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -568,13 +424,11 @@ pub(crate) fn render_tab_merge_requests(
                 (
                     format!("{} CLOSED", icons.state_closed),
                     Style::default()
-                        .fg(THEME.read().unwrap().red)
+                        .fg(theme.red)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().red_bg
+                            theme.red_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -584,13 +438,11 @@ pub(crate) fn render_tab_merge_requests(
                 (
                     format!("{} DRAFT", icons.status_draft),
                     Style::default()
-                        .fg(THEME.read().unwrap().yellow)
+                        .fg(theme.yellow)
                         .bg(if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
-                            THEME.read().unwrap().yellow_bg
+                            theme.yellow_bg
                         })
                         .add_modifier(Modifier::BOLD),
                 )
@@ -600,13 +452,11 @@ pub(crate) fn render_tab_merge_requests(
                     (
                         format!("{} DRAFT", icons.status_draft),
                         Style::default()
-                            .fg(THEME.read().unwrap().yellow)
+                            .fg(theme.yellow)
                             .bg(if is_selected {
-                                THEME.read().unwrap().highlight_bg
-                            } else if is_checked {
-                                THEME.read().unwrap().checked_bg
+                                theme.highlight_bg
                             } else {
-                                THEME.read().unwrap().yellow_bg
+                                theme.yellow_bg
                             })
                             .add_modifier(Modifier::BOLD),
                     )
@@ -614,13 +464,11 @@ pub(crate) fn render_tab_merge_requests(
                     (
                         format!("{} READY", icons.approval_approved),
                         Style::default()
-                            .fg(THEME.read().unwrap().green)
+                            .fg(theme.green)
                             .bg(if is_selected {
-                                THEME.read().unwrap().highlight_bg
-                            } else if is_checked {
-                                THEME.read().unwrap().checked_bg
+                                theme.highlight_bg
                             } else {
-                                THEME.read().unwrap().green_bg
+                                theme.green_bg
                             })
                             .add_modifier(Modifier::BOLD),
                     )
@@ -640,7 +488,7 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -667,14 +515,12 @@ pub(crate) fn render_tab_merge_requests(
             if app.is_column_visible(Tab::MergeRequests, "Mergeable") {
                 let (text, tone) = crate::domain::mr_state::mergeable_cell(m.mergeability.as_ref());
                 let style = {
-                    let t = THEME.read().unwrap();
+                    let t = &theme;
                     match tone {
                         crate::domain::mr_state::MergeTone::Conflict => Style::default()
                             .fg(t.red)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.red_bg
                             })
@@ -683,8 +529,6 @@ pub(crate) fn render_tab_merge_requests(
                             .fg(t.yellow)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.yellow_bg
                             })
@@ -693,10 +537,16 @@ pub(crate) fn render_tab_merge_requests(
                             .fg(t.green)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.green_bg
+                            })
+                            .add_modifier(Modifier::BOLD),
+                        crate::domain::mr_state::MergeTone::Computing => Style::default()
+                            .fg(t.blue)
+                            .bg(if is_selected {
+                                t.highlight_bg
+                            } else {
+                                t.blue_bg
                             })
                             .add_modifier(Modifier::BOLD),
                         _ => Style::default().fg(t.text_muted),
@@ -715,14 +565,12 @@ pub(crate) fn render_tab_merge_requests(
                 let (text, tone) =
                     crate::domain::mr_state::approval_cell(m.approval.as_ref(), app.is_github());
                 let style = {
-                    let t = THEME.read().unwrap();
+                    let t = &theme;
                     match tone {
                         crate::domain::mr_state::ApprovalTone::ChangesRequested => Style::default()
                             .fg(t.red)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.red_bg
                             })
@@ -731,8 +579,6 @@ pub(crate) fn render_tab_merge_requests(
                             .fg(t.yellow)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.yellow_bg
                             })
@@ -741,10 +587,16 @@ pub(crate) fn render_tab_merge_requests(
                             .fg(t.green)
                             .bg(if is_selected {
                                 t.highlight_bg
-                            } else if is_checked {
-                                t.checked_bg
                             } else {
                                 t.green_bg
+                            })
+                            .add_modifier(Modifier::BOLD),
+                        crate::domain::mr_state::ApprovalTone::Pending => Style::default()
+                            .fg(t.yellow)
+                            .bg(if is_selected {
+                                t.highlight_bg
+                            } else {
+                                t.yellow_bg
                             })
                             .add_modifier(Modifier::BOLD),
                         _ => Style::default().fg(t.text_muted),
@@ -765,7 +617,7 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -784,7 +636,7 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
@@ -803,33 +655,43 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
             if app.is_column_visible(Tab::MergeRequests, "Workflow") {
                 let text = crate::domain::mr_state::workflow_cell(m.workflow);
-                let color = match m.workflow {
-                    Some(crate::domain::mr_state::WorkflowStatus::ReturnedToYou) => {
-                        THEME.read().unwrap().red
+                let (color, bg_color) = {
+                    let t = &theme;
+                    match m.workflow {
+                        Some(crate::domain::mr_state::WorkflowStatus::ReturnedToYou) => {
+                            (t.red, Some(t.red_bg))
+                        }
+                        Some(crate::domain::mr_state::WorkflowStatus::ReviewRequested) => {
+                            (t.yellow, Some(t.yellow_bg))
+                        }
+                        Some(crate::domain::mr_state::WorkflowStatus::YourMergeRequest) => {
+                            (t.blue, Some(t.blue_bg))
+                        }
+                        Some(crate::domain::mr_state::WorkflowStatus::ApprovedByYou) => {
+                            (t.green, Some(t.green_bg))
+                        }
+                        _ => (t.text_muted, None),
                     }
-                    Some(crate::domain::mr_state::WorkflowStatus::ReviewRequested) => {
-                        THEME.read().unwrap().yellow
-                    }
-                    Some(crate::domain::mr_state::WorkflowStatus::YourMergeRequest) => {
-                        THEME.read().unwrap().blue
-                    }
-                    Some(crate::domain::mr_state::WorkflowStatus::ApprovedByYou) => {
-                        THEME.read().unwrap().green
-                    }
-                    _ => THEME.read().unwrap().text_muted,
                 };
+                let mut wf_style = Style::default().fg(color);
+                if let Some(bg) = bg_color {
+                    let t = &theme;
+                    wf_style = wf_style
+                        .bg(if is_selected { t.highlight_bg } else { bg })
+                        .add_modifier(Modifier::BOLD);
+                }
                 cells.push(super::helpers::render_fuzzy_cell(
                     &text,
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(color),
+                    wf_style,
                     Alignment::Center,
                 ));
             }
@@ -869,44 +731,42 @@ pub(crate) fn render_tab_merge_requests(
                         let (pipe_text, pipe_color, pipe_bg) = match pipe.status() {
                             "success" => (
                                 format!("{} SUCCESS", icons.status_success),
-                                THEME.read().unwrap().green,
-                                THEME.read().unwrap().green_bg,
+                                theme.green,
+                                theme.green_bg,
                             ),
                             "failed" => (
                                 format!("{} FAILED", icons.status_failed),
-                                THEME.read().unwrap().red,
-                                THEME.read().unwrap().red_bg,
+                                theme.red,
+                                theme.red_bg,
                             ),
                             "running" => (
                                 format!("{} RUNNING", icons.status_running),
-                                THEME.read().unwrap().blue,
-                                THEME.read().unwrap().blue_bg,
+                                theme.blue,
+                                theme.blue_bg,
                             ),
                             "canceled" => (
                                 format!("{} CANCEL", icons.status_canceled),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
+                                theme.text_muted,
+                                theme.inactive_bg,
                             ),
                             "pending" => (
                                 format!("{} PENDING", icons.status_pending),
-                                THEME.read().unwrap().yellow,
-                                THEME.read().unwrap().yellow_bg,
+                                theme.yellow,
+                                theme.yellow_bg,
                             ),
                             "skipped" => (
                                 format!("{} SKIP", icons.status_skipped),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
+                                theme.text_muted,
+                                theme.inactive_bg,
                             ),
                             _ => (
                                 format!("{} UNKNOWN", icons.status_unknown),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
+                                theme.text_muted,
+                                theme.inactive_bg,
                             ),
                         };
                         let bg = if is_selected {
-                            THEME.read().unwrap().highlight_bg
-                        } else if is_checked {
-                            THEME.read().unwrap().checked_bg
+                            theme.highlight_bg
                         } else {
                             pipe_bg
                         };
@@ -927,7 +787,7 @@ pub(crate) fn render_tab_merge_requests(
                             &app.search_query,
                             is_selected,
                             is_checked,
-                            Style::default().fg(THEME.read().unwrap().text_normal),
+                            Style::default().fg(theme.text_normal),
                             Alignment::Left,
                         ));
                     }
@@ -937,7 +797,7 @@ pub(crate) fn render_tab_merge_requests(
                         &app.search_query,
                         is_selected,
                         is_checked,
-                        Style::default().fg(THEME.read().unwrap().text_muted),
+                        Style::default().fg(theme.text_muted),
                         Alignment::Center,
                     ));
                 }
@@ -953,7 +813,7 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().yellow),
+                    Style::default().fg(theme.yellow),
                     Alignment::Left,
                 ));
             }
@@ -964,22 +824,31 @@ pub(crate) fn render_tab_merge_requests(
                     &app.search_query,
                     is_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_selected {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
-            } else if is_checked {
-                Style::default().bg(THEME.read().unwrap().checked_bg)
+                Style::default().bg(theme.highlight_bg)
             } else {
                 Style::default()
             };
+            // yazi-style leftmost selection bar: a 1-wide colored stripe on
+            // selected rows instead of highlighting the whole row.
+            let bar_cell = Cell::from(" ").style(if is_checked {
+                Style::default().bg(theme.checked_bg)
+            } else {
+                Style::default()
+            });
+            cells.insert(0, bar_cell);
             Row::new(cells).style(row_style).height(1)
         });
 
         let mut header_cells = Vec::new();
         let mut widths = Vec::new();
+
+        header_cells.push(Cell::from(""));
+        widths.push(Constraint::Length(1));
 
         if app.is_column_visible(Tab::MergeRequests, "ID") {
             header_cells.push(Cell::from("ID"));
@@ -1063,474 +932,56 @@ pub(crate) fn render_tab_merge_requests(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(THEME.read().unwrap().border))
-            .title(format!(" {} Details ", icons.label_details))
+            .border_style(Style::default().fg(theme.border))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             );
         if let Some(selected) = app.mrs.state.selected() {
             if let Some(mr) = filtered_mrs.get(selected) {
-                let milestone = mr
-                    .milestone
-                    .as_ref()
-                    .map(|m| m.title.as_str())
-                    .unwrap_or("None");
-                let assignees = if mr.assignees.is_empty() {
-                    "None".to_string()
-                } else {
-                    mr.assignees
-                        .iter()
-                        .map(|a| format!("@{}", a.username))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let reviewers = if mr.reviewers.is_empty() {
-                    "None".to_string()
-                } else {
-                    mr.reviewers
-                        .iter()
-                        .map(|r| format!("@{}", r.username))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let draft_status = if mr.draft { "DRAFT" } else { "READY" };
-                let draft_color = if mr.draft {
-                    THEME.read().unwrap().yellow
-                } else {
-                    THEME.read().unwrap().green
-                };
-
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Title:     ",
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        &mr.title,
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(""));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Author:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("@{}", mr.author.username),
-                        Style::default().fg(THEME.read().unwrap().blue),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Assignees: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(assignees, Style::default().fg(THEME.read().unwrap().blue)),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Reviewers: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(reviewers, Style::default().fg(THEME.read().unwrap().blue)),
-                ]));
-
-                // Workflow — omitted entirely for `NotYours` and unknown, so
-                // MRs with no relation to you (and failed/unsupported
-                // fetches) show nothing rather than a misleading status.
-                if let Some(label) = crate::domain::mr_state::workflow_label(mr.workflow) {
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Workflow:  ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(
-                            format!(
-                                "{} {}",
-                                crate::domain::mr_state::workflow_icon(mr.workflow),
-                                label
-                            ),
-                            Style::default().fg(THEME.read().unwrap().text_normal),
-                        ),
-                    ]));
-                }
-
-                // Approval — omitted entirely when unknown, so a failed fetch
-                // never reads as "not approved".
-                if let Some(ap) = mr.approval.as_ref() {
-                    let (label, color) = if ap.changes_requested {
-                        (
-                            format!("{} Changes requested", icons.approval_changes),
-                            THEME.read().unwrap().red,
-                        )
-                    } else if ap.awaiting_you {
-                        let counts = match ap.approvals_required {
-                            Some(r) if r > 0 => format!("{}/{}", ap.approved_by.len(), r),
-                            _ => ap.approved_by.len().to_string(),
-                        };
-                        (
-                            format!("{} Needs approval ({})", icons.approval_pending, counts),
-                            THEME.read().unwrap().yellow,
-                        )
-                    } else if ap.approved && !ap.approved_by.is_empty() {
-                        let counts = match ap.approvals_required {
-                            Some(r) if r > 0 => format!(" ({}/{})", ap.approved_by.len(), r),
-                            _ => format!(" ({})", ap.approved_by.len()),
-                        };
-                        (
-                            format!("{} Approved{}", icons.approval_approved, counts),
-                            THEME.read().unwrap().green,
-                        )
-                    } else {
-                        (
-                            "Pending approval".to_string(),
-                            THEME.read().unwrap().text_muted,
-                        )
-                    };
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Approvals: ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(label, Style::default().fg(color)),
-                    ]));
-
-                    // The "your approval is needed" case is already carried
-                    // by the Approvals: value above (it reads
-                    // "Needs approval (0/1)" when `awaiting_you`), so no
-                    // separate marker is needed for it here.
-                    let approvers = if ap.approved_by.is_empty() {
-                        "—".to_string()
-                    } else {
-                        ap.approved_by
+                let is_github = app.is_github();
+                let unresolved_threads = if is_github {
+                    None
+                } else if app.diff_view.as_ref().map(|d| d.mr_iid) == Some(mr.iid) {
+                    Some(
+                        app.current_comments
                             .iter()
-                            .map(|u| {
-                                if ap.current_user.as_deref() == Some(u.as_str()) {
-                                    format!("@{} (you)", u)
-                                } else {
-                                    format!("@{}", u)
-                                }
+                            .filter(|c| {
+                                c.resolvable.unwrap_or(false) && !c.resolved.unwrap_or(false)
                             })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Approvers: ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(approvers, Style::default().fg(THEME.read().unwrap().blue)),
-                    ]));
-                }
-
-                // Mergeable — likewise omitted when unknown.
-                if let Some(mg) = mr.mergeability.as_ref() {
-                    let (label, color) = if mg.conflicts {
-                        (
-                            format!("{} Merge conflicts", icons.merge_conflict),
-                            THEME.read().unwrap().red,
-                        )
-                    } else if mg.needs_rebase {
-                        (
-                            format!("{} Behind target — needs rebase", icons.merge_rebase),
-                            THEME.read().unwrap().yellow,
-                        )
-                    } else if mg.computing {
-                        (
-                            format!("{} Checking…", icons.merge_checking),
-                            THEME.read().unwrap().text_muted,
-                        )
-                    } else {
-                        (
-                            format!("{} No conflicts", icons.merge_clean),
-                            THEME.read().unwrap().green,
-                        )
-                    };
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Mergeable: ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(label, Style::default().fg(color)),
-                    ]));
-                }
-
-                // One Threads line. The blocking flag is always available on
-                // GitLab; the count only after the diff has been fetched for
-                // this MR. GitHub deliberately omits this line entirely:
-                // `blocking_discussions_resolved` has no GitHub equivalent
-                // (always `None` there), and no GitHub-side count can stand
-                // in for it — `list_mr_notes` hard-codes `resolved:
-                // Some(false)` for every review comment, so
-                // `unresolved_threads_count()` on GitHub counts *all*
-                // threads, not unresolved ones. Rendering that as a threads
-                // status would be a confidently wrong number, which is worse
-                // than an absent line. (Spec: the design's Threads matrix was
-                // written assuming the flag was universally available; this
-                // omission is the corrected behavior, not a gap to fill.)
-                let count = if Some(mr.iid) == app.last_fetched_mr_iid {
-                    Some(app.unresolved_threads_count())
+                            .count(),
+                    )
                 } else {
                     None
                 };
-                if let Some((threads_text, tone)) = crate::domain::mr_state::threads_line_text(
-                    mr.blocking_discussions_resolved,
-                    count,
-                    &icons,
-                ) {
-                    let threads_color = match tone {
-                        crate::domain::mr_state::ThreadsTone::Blocking => THEME.read().unwrap().red,
-                        crate::domain::mr_state::ThreadsTone::Clean => THEME.read().unwrap().green,
-                    };
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Threads:   ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(threads_text, Style::default().fg(threads_color)),
-                    ]));
-                }
 
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Milestone: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(milestone, Style::default().fg(THEME.read().unwrap().purple)),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Target:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &mr.target_branch,
-                        Style::default().fg(THEME.read().unwrap().purple),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "State:     ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        if mr.state == "opened" {
-                            format!("{} OPEN", icons.state_open)
-                        } else if mr.state == "merged" {
-                            format!("{} MERGED", icons.state_merged)
-                        } else {
-                            format!("{} CLOSED", icons.state_closed)
-                        },
-                        Style::default()
-                            .fg(if mr.state == "opened" {
-                                THEME.read().unwrap().green
-                            } else if mr.state == "merged" {
-                                THEME.read().unwrap().purple
-                            } else {
-                                THEME.read().unwrap().red
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" (", Style::default().fg(THEME.read().unwrap().text_muted)),
-                    Span::styled(
-                        draft_status,
-                        Style::default()
-                            .fg(draft_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(")", Style::default().fg(THEME.read().unwrap().text_muted)),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Updated:   ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        time_ago(&mr.updated_at),
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                let resolved_pipe = mr.head_pipeline.as_ref().or_else(|| {
-                    if is_github {
-                        app.pipelines
-                            .items
-                            .iter()
-                            .find(|p| p.ref_branch() == mr.source_branch)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(pipe) = resolved_pipe {
-                    let stages_dots = if let Some(jobs) = app.pipeline_jobs.get(&pipe.id()) {
-                        super::helpers::get_stages_dots(jobs)
-                    } else {
-                        icons.label_loading.clone()
-                    };
-
-                    if stages_dots.is_empty() {
-                        let (pipe_text, pipe_color, pipe_bg) = match pipe.status() {
-                            "success" => (
-                                format!("{} SUCCESS", icons.status_success),
-                                THEME.read().unwrap().green,
-                                THEME.read().unwrap().green_bg,
-                            ),
-                            "failed" => (
-                                format!("{} FAILED", icons.status_failed),
-                                THEME.read().unwrap().red,
-                                THEME.read().unwrap().red_bg,
-                            ),
-                            "running" => (
-                                format!("{} RUNNING", icons.status_running),
-                                THEME.read().unwrap().blue,
-                                THEME.read().unwrap().blue_bg,
-                            ),
-                            "canceled" => (
-                                format!("{} CANCEL", icons.status_canceled),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
-                            ),
-                            "pending" => (
-                                format!("{} PENDING", icons.status_pending),
-                                THEME.read().unwrap().yellow,
-                                THEME.read().unwrap().yellow_bg,
-                            ),
-                            "skipped" => (
-                                format!("{} SKIP", icons.status_skipped),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
-                            ),
-                            _ => (
-                                format!("{} UNKNOWN", icons.status_unknown),
-                                THEME.read().unwrap().text_muted,
-                                THEME.read().unwrap().inactive_bg,
-                            ),
-                        };
-                        text.push(Line::from(vec![
-                            Span::styled(
-                                if is_github {
-                                    "Action:    "
-                                } else {
-                                    "Pipeline:  "
-                                },
-                                Style::default().fg(THEME.read().unwrap().text_muted),
-                            ),
-                            Span::styled(
-                                format!(" {} ", pipe_text),
-                                Style::default()
-                                    .fg(pipe_color)
-                                    .bg(pipe_bg)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ]));
-                    } else {
-                        text.push(Line::from(vec![
-                            Span::styled(
-                                if is_github {
-                                    "Action:    "
-                                } else {
-                                    "Pipeline:  "
-                                },
-                                Style::default().fg(THEME.read().unwrap().text_muted),
-                            ),
-                            Span::styled(
-                                stages_dots,
-                                Style::default().fg(THEME.read().unwrap().text_normal),
-                            ),
-                        ]));
-                    }
-                }
-                text.push(Line::from(""));
-                let mut label_spans = vec![Span::styled(
-                    "Labels:    ",
-                    Style::default().fg(THEME.read().unwrap().text_muted),
-                )];
-                if mr.labels.is_empty() {
-                    label_spans.push(Span::styled(
-                        "None",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ));
-                } else {
-                    for (idx, label) in mr.labels.iter().enumerate() {
-                        if idx > 0 {
-                            label_spans.push(Span::styled(
-                                ", ",
-                                Style::default().fg(THEME.read().unwrap().text_normal),
-                            ));
-                        }
-                        let label_color = super::helpers::get_label_color(label, &app.label_colors);
-                        label_spans.push(Span::styled(
-                            label,
-                            Style::default()
-                                .fg(label_color)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                }
-                text.push(Line::from(label_spans));
-                if let Some(desc) = &mr.description {
-                    if !desc.trim().is_empty() {
-                        text.push(Line::from(""));
-                        text.push(Line::from(vec![Span::styled(
-                            "Description:",
-                            Style::default()
-                                .fg(THEME.read().unwrap().header_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )]));
-                        text.extend(render_markdown(desc));
-                    }
-                }
-
-                let viewport_height = detail_rect.height.saturating_sub(2) as usize;
-                let content_length = text.len();
-                let max_scroll = content_length.saturating_sub(viewport_height) as u16;
-                app.detail_scroll = app.detail_scroll.min(max_scroll);
-
-                let title_suffix = if content_length > viewport_height {
-                    let percent = (app.detail_scroll as usize * 100) / max_scroll.max(1) as usize;
-                    format!(" [Shift+J/K | {}%] ", percent.min(100))
-                } else {
-                    String::new()
-                };
-
-                let preview_block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(THEME.read().unwrap().border))
-                    .title(format!(" Details{} ", title_suffix))
-                    .title_style(
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::BOLD),
-                    );
-
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true })
-                        .scroll((app.detail_scroll, 0)),
+                let doc =
+                    crate::entity_editor::build_mr_document(mr, is_github, unresolved_threads);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_pipelines(
     f: &mut Frame,
     app: &mut App,
@@ -1540,6 +991,10 @@ pub(crate) fn render_tab_pipelines(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     let is_github = app.is_github();
     if app.pipelines.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
@@ -1551,7 +1006,7 @@ pub(crate) fn render_tab_pipelines(
             })
             .alignment(Alignment::Center)
             .block(main_block.clone())
-            .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+            .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
@@ -1563,10 +1018,10 @@ pub(crate) fn render_tab_pipelines(
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(format!(" {} Details ", icons.label_details))
-                    .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                    .title(format!(" {} Preview ", icons.label_details))
+                    .border_style(Style::default().fg(theme.border)),
             )
-            .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+            .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -1585,12 +1040,7 @@ pub(crate) fn render_tab_pipelines(
             &mut filtered_pipelines,
             &app.column_filters,
             Tab::Pipelines,
-            |item, col| match col {
-                "ID" => vec![item.id().to_string()],
-                "Status" => vec![item.status().to_string()],
-                "Ref" => vec![item.ref_branch().to_string()],
-                _ => vec![],
-            },
+            App::pipeline_filter_values,
         );
 
         let rows = filtered_pipelines.iter().enumerate().map(|(idx, p)| {
@@ -1598,43 +1048,43 @@ pub(crate) fn render_tab_pipelines(
             let (status_text, status_color, bg_color) = match p.status() {
                 "success" => (
                     format!("{} SUCCESS", icons.status_success),
-                    THEME.read().unwrap().green,
-                    THEME.read().unwrap().green_bg,
+                    theme.green,
+                    theme.green_bg,
                 ),
                 "failed" => (
                     format!("{} FAILED", icons.status_failed),
-                    THEME.read().unwrap().red,
-                    THEME.read().unwrap().red_bg,
+                    theme.red,
+                    theme.red_bg,
                 ),
                 "running" => (
                     format!("{} RUNNING", icons.status_running),
-                    THEME.read().unwrap().blue,
-                    THEME.read().unwrap().blue_bg,
+                    theme.blue,
+                    theme.blue_bg,
                 ),
                 "canceled" => (
                     format!("{} CANCEL", icons.status_canceled),
-                    THEME.read().unwrap().text_muted,
-                    THEME.read().unwrap().inactive_bg,
+                    theme.text_muted,
+                    theme.inactive_bg,
                 ),
                 "pending" => (
                     format!("{} PENDING", icons.status_pending),
-                    THEME.read().unwrap().yellow,
-                    THEME.read().unwrap().yellow_bg,
+                    theme.yellow,
+                    theme.yellow_bg,
                 ),
                 "skipped" => (
                     format!("{} SKIP", icons.status_skipped),
-                    THEME.read().unwrap().text_muted,
-                    THEME.read().unwrap().inactive_bg,
+                    theme.text_muted,
+                    theme.inactive_bg,
                 ),
                 "manual" => (
                     format!("{} MANUAL", icons.status_manual),
-                    THEME.read().unwrap().text_muted,
-                    THEME.read().unwrap().inactive_bg,
+                    theme.text_muted,
+                    theme.inactive_bg,
                 ),
                 _ => (
                     format!("{} UNKNOWN", icons.status_unknown),
-                    THEME.read().unwrap().text_muted,
-                    THEME.read().unwrap().inactive_bg,
+                    theme.text_muted,
+                    theme.inactive_bg,
                 ),
             };
             let stages_dots = if let Some(jobs) = app.pipeline_jobs.get(&p.id()) {
@@ -1644,9 +1094,9 @@ pub(crate) fn render_tab_pipelines(
             };
             let is_checked = app.selected_pipelines.contains(&p.id());
             let status_bg = if is_row_highlighted {
-                THEME.read().unwrap().highlight_bg
+                theme.highlight_bg
             } else if is_checked {
-                THEME.read().unwrap().checked_bg
+                theme.checked_bg
             } else {
                 bg_color
             };
@@ -1657,7 +1107,7 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -1680,7 +1130,17 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
+                    Alignment::Left,
+                ));
+            }
+            if app.is_column_visible(Tab::Pipelines, "Source") {
+                row_cells.push(super::helpers::render_fuzzy_cell(
+                    &truncate(p.source().unwrap_or_default(), 18),
+                    &app.search_query,
+                    is_row_highlighted,
+                    is_checked,
+                    Style::default().fg(theme.text_muted),
                     Alignment::Left,
                 ));
             }
@@ -1690,7 +1150,7 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -1700,7 +1160,7 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -1710,7 +1170,7 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_muted),
+                    Style::default().fg(theme.text_muted),
                     Alignment::Left,
                 ));
             }
@@ -1720,9 +1180,26 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
+            }
+            if app.is_column_visible(Tab::Pipelines, "Created") {
+                let created_str = p.created_at().map(|c| time_ago(c)).unwrap_or_default();
+                row_cells.push(Cell::from(Span::styled(
+                    truncate(&created_str, 15),
+                    Style::default().fg(theme.yellow),
+                )));
+            }
+            if app.is_column_visible(Tab::Pipelines, "Duration") {
+                let duration = p
+                    .duration_seconds()
+                    .map(|d| format!("{}m {}s", d / 60, d % 60))
+                    .unwrap_or_else(|| "-".to_string());
+                row_cells.push(Cell::from(Span::styled(
+                    duration,
+                    Style::default().fg(theme.text_normal),
+                )));
             }
             if app.is_column_visible(Tab::Pipelines, "Ref") {
                 row_cells.push(super::helpers::render_fuzzy_cell(
@@ -1730,14 +1207,14 @@ pub(crate) fn render_tab_pipelines(
                     &app.search_query,
                     is_row_highlighted,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().purple),
+                    Style::default().fg(theme.purple),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_row_highlighted {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else if is_checked {
-                Style::default().bg(THEME.read().unwrap().checked_bg)
+                Style::default().bg(theme.checked_bg)
             } else {
                 Style::default()
             };
@@ -1761,6 +1238,10 @@ pub(crate) fn render_tab_pipelines(
             header_cells.push(Cell::from("Stages"));
             widths.push(Constraint::Length(14));
         }
+        if app.is_column_visible(Tab::Pipelines, "Source") {
+            header_cells.push(Cell::from("Source"));
+            widths.push(Constraint::Length(16));
+        }
         if app.is_column_visible(Tab::Pipelines, "Name") {
             header_cells.push(Cell::from("Name"));
             widths.push(Constraint::Length(22));
@@ -1776,6 +1257,14 @@ pub(crate) fn render_tab_pipelines(
         if app.is_column_visible(Tab::Pipelines, "Actor") {
             header_cells.push(Cell::from("Actor"));
             widths.push(Constraint::Length(18));
+        }
+        if app.is_column_visible(Tab::Pipelines, "Created") {
+            header_cells.push(Cell::from("Created"));
+            widths.push(Constraint::Length(15));
+        }
+        if app.is_column_visible(Tab::Pipelines, "Duration") {
+            header_cells.push(Cell::from("Duration"));
+            widths.push(Constraint::Length(14));
         }
         if app.is_column_visible(Tab::Pipelines, "Ref") {
             header_cells.push(Cell::from("Ref"));
@@ -1796,118 +1285,40 @@ pub(crate) fn render_tab_pipelines(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} Details ", icons.label_details))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             )
-            .border_style(Style::default().fg(THEME.read().unwrap().border));
+            .border_style(Style::default().fg(theme.border));
         if let Some(selected) = app.pipelines.state.selected() {
             if let Some(p) = filtered_pipelines.get(selected) {
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        if is_github {
-                            "Run ID:     "
-                        } else {
-                            "Pipeline ID: "
-                        },
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("#{}", p.id()),
-                        Style::default()
-                            .fg(THEME.read().unwrap().blue)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Ref:         ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format_ref(p.ref_branch()),
-                        Style::default().fg(THEME.read().unwrap().purple),
-                    ),
-                ]));
-
-                let (status_text, status_color) = match p.status() {
-                    "success" => ("success", THEME.read().unwrap().green),
-                    "failed" => ("failed", THEME.read().unwrap().red),
-                    "running" => ("running", THEME.read().unwrap().blue),
-                    "canceled" => ("canceled", THEME.read().unwrap().text_muted),
-                    "pending" => ("pending", THEME.read().unwrap().yellow),
-                    _ => ("unknown", THEME.read().unwrap().text_muted),
-                };
-
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Status:      ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        status_text,
-                        Style::default()
-                            .fg(status_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Updated:     ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        time_ago(p.updated_at()),
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                text.push(Line::from(""));
-
-                if let Some(jobs) = app.pipeline_jobs.get(&p.id()) {
-                    let stage_label = if is_github {
-                        "Jobs Status:"
-                    } else {
-                        "Stages Success Rate:"
-                    };
-                    text.push(Line::from(vec![Span::styled(
-                        format!("{} {stage_label}", icons.label_stages),
-                        Style::default()
-                            .fg(THEME.read().unwrap().header_fg)
-                            .add_modifier(Modifier::BOLD),
-                    )]));
-                    text.push(Line::from(""));
-                    super::helpers::append_stage_summaries(&mut text, jobs);
-                } else {
-                    text.push(Line::from(vec![Span::styled(
-                        if is_github {
-                            "Loading jobs..."
-                        } else {
-                            "Loading stages..."
-                        },
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )]));
-                }
-                text.push(Line::from(""));
-                f.render_widget(Paragraph::new(text).block(preview_block), detail_rect);
+                let jobs = app.pipeline_jobs.get(&p.id()).cloned().unwrap_or_default();
+                let doc = crate::entity_editor::build_pipeline_document(p, &jobs);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
+                    detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
+                );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_jobs(
     f: &mut Frame,
     app: &mut App,
@@ -1917,24 +1328,25 @@ pub(crate) fn render_tab_jobs(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
     let icons = crate::config::ICONS.read().unwrap();
     if app.jobs.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
             Paragraph::new(format!("\n\n {} Loading jobs...", icons.label_loading))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
-            Paragraph::new("Select a job to view details...")
+            Paragraph::new("Select a job to view preview...")
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else if !app.jobs.items.is_empty() {
@@ -1955,133 +1367,80 @@ pub(crate) fn render_tab_jobs(
                 "Status" => vec![item.status().to_string()],
                 "Name" => vec![item.name().to_string()],
                 "Matrix" => vec![item.matrix().map(|m| m.to_string()).unwrap_or_default()],
+                "Runner" => vec![item.runner().unwrap_or("-").to_string()],
+                "Needs" => item.needs().to_vec(),
+                "Duration" => vec![
+                    item.duration_seconds()
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
+                ],
                 _ => vec![],
             },
         );
 
         let rows = filtered_jobs.iter().enumerate().map(|(i, j)| {
-            let (matrix_display, status_text_display, status_color_display, status_bg_display) =
-                if app.collapse_matrix_jobs {
-                    let variants: Vec<&crate::domain::pipelines::Job> = app
-                        .jobs
-                        .items
-                        .iter()
-                        .filter(|job| job.name() == j.name())
-                        .collect();
-
-                    let count = variants.len();
-                    let mut overall_status = "success";
-                    if variants.iter().any(|v| v.status() == "failed") {
-                        overall_status = "failed";
-                    } else if variants.iter().any(|v| v.status() == "running") {
-                        overall_status = "running";
-                    } else if variants
-                        .iter()
-                        .any(|v| v.status() == "pending" || v.status() == "preparing")
-                    {
-                        overall_status = "pending";
-                    } else if variants.iter().any(|v| v.status() == "skipped")
-                        && variants
-                            .iter()
-                            .all(|v| v.status() == "skipped" || v.status() == "success")
-                    {
-                        overall_status = "skipped";
-                    }
-
-                    let (st, sc, sbg) = match overall_status {
-                        "success" => (
-                            format!("{} SUCCESS", icons.status_success),
-                            THEME.read().unwrap().green,
-                            THEME.read().unwrap().green_bg,
-                        ),
-                        "failed" => (
-                            format!("{} FAILED", icons.status_failed),
-                            THEME.read().unwrap().red,
-                            THEME.read().unwrap().red_bg,
-                        ),
-                        "running" => (
-                            format!("{} RUNNING", icons.status_running),
-                            THEME.read().unwrap().blue,
-                            THEME.read().unwrap().blue_bg,
-                        ),
-                        "pending" => (
-                            format!("{} PENDING", icons.status_pending),
-                            THEME.read().unwrap().yellow,
-                            THEME.read().unwrap().yellow_bg,
-                        ),
-                        _ => (
-                            format!("{} SKIP", icons.status_skipped),
-                            THEME.read().unwrap().text_muted,
-                            THEME.read().unwrap().inactive_bg,
-                        ),
-                    };
-
-                    let m_str = if count > 1 {
-                        format!("{} [{} variants]", icons.matrix_variant, count)
-                    } else if let Some(m) = j.matrix() {
-                        format!("{} [{}]", icons.matrix_variant, m)
-                    } else {
-                        String::new()
-                    };
-
-                    (m_str, st, sc, sbg)
-                } else {
-                    let (status_text, status_color, bg_color) = match j.status() {
-                        "success" => (
-                            format!("{} SUCCESS", icons.status_success),
-                            THEME.read().unwrap().green,
-                            THEME.read().unwrap().green_bg,
-                        ),
-                        "failed" => (
-                            format!("{} FAILED", icons.status_failed),
-                            THEME.read().unwrap().red,
-                            THEME.read().unwrap().red_bg,
-                        ),
-                        "running" => (
-                            format!("{} RUNNING", icons.status_running),
-                            THEME.read().unwrap().blue,
-                            THEME.read().unwrap().blue_bg,
-                        ),
-                        "canceled" => (
-                            format!("{} CANCEL", icons.status_canceled),
-                            THEME.read().unwrap().text_muted,
-                            THEME.read().unwrap().inactive_bg,
-                        ),
-                        "pending" => (
-                            format!("{} PENDING", icons.status_pending),
-                            THEME.read().unwrap().yellow,
-                            THEME.read().unwrap().yellow_bg,
-                        ),
-                        "skipped" => (
-                            format!("{} SKIP", icons.status_skipped),
-                            THEME.read().unwrap().text_muted,
-                            THEME.read().unwrap().inactive_bg,
-                        ),
-                        "manual" => (
-                            format!("{} MANUAL", icons.status_manual),
-                            THEME.read().unwrap().text_muted,
-                            THEME.read().unwrap().inactive_bg,
-                        ),
-                        _ => (
-                            format!("{} UNKNOWN", icons.status_unknown),
-                            THEME.read().unwrap().text_muted,
-                            THEME.read().unwrap().inactive_bg,
-                        ),
-                    };
-                    let m_str = if let Some(m) = j.matrix() {
-                        format!("{} [{}]", icons.matrix_variant, m)
-                    } else {
-                        String::new()
-                    };
-                    (m_str, status_text, status_color, bg_color)
+            let (matrix_display, status_text_display, status_color_display, status_bg_display) = {
+                let (status_text, status_color, bg_color) = match j.status() {
+                    "success" => (
+                        format!("{} SUCCESS", icons.status_success),
+                        theme.green,
+                        theme.green_bg,
+                    ),
+                    "failed" => (
+                        format!("{} FAILED", icons.status_failed),
+                        theme.red,
+                        theme.red_bg,
+                    ),
+                    "running" => (
+                        format!("{} RUNNING", icons.status_running),
+                        theme.blue,
+                        theme.blue_bg,
+                    ),
+                    "canceled" => (
+                        format!("{} CANCEL", icons.status_canceled),
+                        theme.text_muted,
+                        theme.inactive_bg,
+                    ),
+                    "pending" => (
+                        format!("{} PENDING", icons.status_pending),
+                        theme.yellow,
+                        theme.yellow_bg,
+                    ),
+                    "skipped" => (
+                        format!("{} SKIP", icons.status_skipped),
+                        theme.text_muted,
+                        theme.inactive_bg,
+                    ),
+                    "manual" => (
+                        format!("{} MANUAL", icons.status_manual),
+                        theme.text_muted,
+                        theme.inactive_bg,
+                    ),
+                    "preparing" => (
+                        format!("{} PREPARE", icons.status_pending),
+                        theme.yellow,
+                        theme.yellow_bg,
+                    ),
+                    _ => (
+                        format!("{} UNKNOWN", icons.status_unknown),
+                        theme.text_muted,
+                        theme.inactive_bg,
+                    ),
                 };
+                let m_str = if let Some(m) = j.matrix() {
+                    format!("{} [{}]", icons.matrix_variant, m)
+                } else {
+                    String::new()
+                };
+                (m_str, status_text, status_color, bg_color)
+            };
 
             let is_job_selected = Some(i) == app.jobs.state.selected();
             let is_checked = app.selected_jobs.contains(&j.id());
             let status_bg = if is_job_selected {
-                THEME.read().unwrap().highlight_bg
+                theme.highlight_bg
             } else if is_checked {
-                THEME.read().unwrap().checked_bg
+                theme.checked_bg
             } else {
                 status_bg_display
             };
@@ -2092,11 +1451,11 @@ pub(crate) fn render_tab_jobs(
             let mut row_cells = Vec::new();
             if app.is_column_visible(Tab::Jobs, "ID") {
                 row_cells.push(super::helpers::render_fuzzy_cell(
-                    &j.id().to_string(),
+                    &format!("#{}", j.id()),
                     &app.search_query,
                     is_job_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -2106,7 +1465,7 @@ pub(crate) fn render_tab_jobs(
                     &app.search_query,
                     is_job_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().purple),
+                    Style::default().fg(theme.purple),
                     Alignment::Left,
                 ));
             }
@@ -2129,7 +1488,7 @@ pub(crate) fn render_tab_jobs(
                     &app.search_query,
                     is_job_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -2139,14 +1498,46 @@ pub(crate) fn render_tab_jobs(
                     &app.search_query,
                     is_job_selected,
                     is_checked,
-                    Style::default().fg(THEME.read().unwrap().text_muted),
+                    Style::default().fg(theme.text_muted),
                     Alignment::Left,
                 ));
             }
+            if app.is_column_visible(Tab::Jobs, "Runner") {
+                let runner_str = j.runner().unwrap_or("-");
+                row_cells.push(super::helpers::render_fuzzy_cell(
+                    &truncate(runner_str, 20),
+                    &app.search_query,
+                    is_job_selected,
+                    is_checked,
+                    Style::default().fg(theme.text_normal),
+                    Alignment::Left,
+                ));
+            }
+            if app.is_column_visible(Tab::Jobs, "Needs") {
+                let needs_str = if j.needs().is_empty() {
+                    "-".to_string()
+                } else {
+                    j.needs().join(", ")
+                };
+                row_cells.push(Cell::from(Span::styled(
+                    truncate(&needs_str, 25),
+                    Style::default().fg(theme.text_muted),
+                )));
+            }
+            if app.is_column_visible(Tab::Jobs, "Duration") {
+                let dur_str = match j.duration_seconds() {
+                    Some(d) => format!("{}m {}s", d / 60, d % 60),
+                    None => "-".to_string(),
+                };
+                row_cells.push(Cell::from(Span::styled(
+                    dur_str,
+                    Style::default().fg(theme.text_normal),
+                )));
+            }
             let row_style = if is_job_selected {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else if is_checked {
-                Style::default().bg(THEME.read().unwrap().checked_bg)
+                Style::default().bg(theme.checked_bg)
             } else {
                 Style::default()
             };
@@ -2178,6 +1569,18 @@ pub(crate) fn render_tab_jobs(
             header_cells.push(Cell::from("Matrix"));
             widths.push(Constraint::Length(20));
         }
+        if app.is_column_visible(Tab::Jobs, "Runner") {
+            header_cells.push(Cell::from("Runner"));
+            widths.push(Constraint::Length(18));
+        }
+        if app.is_column_visible(Tab::Jobs, "Needs") {
+            header_cells.push(Cell::from("Needs"));
+            widths.push(Constraint::Length(14));
+        }
+        if app.is_column_visible(Tab::Jobs, "Duration") {
+            header_cells.push(Cell::from("Duration"));
+            widths.push(Constraint::Length(14));
+        }
 
         if widths.is_empty() {
             widths.push(Constraint::Min(0));
@@ -2188,17 +1591,7 @@ pub(crate) fn render_tab_jobs(
         let jobs_title = Tab::Jobs.title(kind);
         let table = Table::new(rows, widths)
             .header(Row::new(header_cells).style(header_style).height(1))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} ", jobs_title))
-                    .title_style(
-                        Style::default()
-                            .fg(THEME.read().unwrap().header_fg)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .border_style(Style::default().fg(THEME.read().unwrap().border_focused)),
-            )
+            .block(main_block.clone().title(format!(" {} ", jobs_title)))
             .row_highlight_style(highlight_style)
             .highlight_symbol(format!(" {} ", icons.highlight_arrow));
 
@@ -2219,27 +1612,26 @@ pub(crate) fn render_tab_jobs(
         if app.job_trace_loading {
             let preview_block = Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" {} Details / Trace ", icons.label_details))
+                .title(format!(" {} Preview ", icons.label_details))
                 .title_style(
                     Style::default()
-                        .fg(THEME.read().unwrap().text_muted)
+                        .fg(theme.text_muted)
                         .add_modifier(Modifier::BOLD),
                 )
-                .border_style(Style::default().fg(THEME.read().unwrap().border));
+                .border_style(Style::default().fg(theme.border));
 
             f.render_widget(
                 Paragraph::new("\n\n  Loading job trace... (Press Esc to cancel)")
                     .alignment(Alignment::Center)
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         } else if let Some(trace) = &app.job_trace {
             let width = detail_rect.width.saturating_sub(2) as usize;
             let height = detail_rect.height.saturating_sub(2) as usize;
 
-            let formatted_lines =
-                crate::utils::format::parse_ansi_trace(trace, &THEME.read().unwrap());
+            let formatted_lines = crate::utils::format::parse_ansi_trace(trace, &theme);
 
             let total_lines = if app.job_trace_wrap {
                 let stripped = crate::utils::format::strip_ansi_escapes(trace);
@@ -2265,27 +1657,40 @@ pub(crate) fn render_tab_jobs(
             };
 
             let help_text = if app.job_trace_wrap {
-                " Esc: Back | Enter: Zoom | j/k: Scroll | w: No-wrap "
+                " Esc: Back | Enter: Zoom | j/k: Scroll | /: Search | f: Follow | w: No-wrap "
             } else {
-                " Esc: Back | Enter: Zoom | j/k: Scroll | w: Wrap "
+                " Esc: Back | Enter: Zoom | j/k: Scroll | /: Search | f: Follow | w: Wrap "
+            };
+            let search_suffix = if app.job_trace_search_query.is_empty() {
+                String::new()
+            } else {
+                format!(" [Search: {}]", app.job_trace_search_query)
+            };
+            let follow_suffix = if app.job_trace_follow {
+                " [FOLLOW]"
+            } else {
+                ""
             };
 
             let preview_block = Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" Details / Trace{} ", title_suffix))
+                .title(format!(
+                    " Preview{}{}{} ",
+                    title_suffix, search_suffix, follow_suffix
+                ))
                 .title_style(
                     Style::default()
-                        .fg(THEME.read().unwrap().text_muted)
+                        .fg(theme.text_muted)
                         .add_modifier(Modifier::BOLD),
                 )
                 .title_bottom(
                     ratatui::text::Line::from(vec![Span::styled(
                         help_text,
-                        Style::default().fg(THEME.read().unwrap().text_muted),
+                        Style::default().fg(theme.text_muted),
                     )])
                     .alignment(Alignment::Right),
                 )
-                .border_style(Style::default().fg(THEME.read().unwrap().border));
+                .border_style(Style::default().fg(theme.border));
 
             let mut paragraph = Paragraph::new(formatted_lines)
                 .block(preview_block)
@@ -2299,14 +1704,87 @@ pub(crate) fn render_tab_jobs(
         } else {
             let preview_block = Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" {} Details / Trace ", icons.label_details))
+                .title(format!(" {} Preview ", icons.label_details))
                 .title_style(
                     Style::default()
-                        .fg(THEME.read().unwrap().text_muted)
+                        .fg(theme.text_muted)
                         .add_modifier(Modifier::BOLD),
                 )
-                .border_style(Style::default().fg(THEME.read().unwrap().border));
+                .border_style(Style::default().fg(theme.border));
             let mut text = Vec::new();
+
+            // Show selected job metadata first
+            if let Some(selected) = app.jobs.state.selected() {
+                if let Some(j) = filtered_jobs.get(selected) {
+                    let (status_text, status_color) = match j.status() {
+                        "success" => ("success", theme.green),
+                        "failed" => ("failed", theme.red),
+                        "running" => ("running", theme.blue),
+                        "canceled" => ("canceled", theme.text_muted),
+                        "pending" => ("pending", theme.yellow),
+                        "skipped" => ("skipped", theme.text_muted),
+                        _ => ("unknown", theme.text_muted),
+                    };
+                    text.push(Line::from(vec![
+                        Span::styled("Name:     ", Style::default().fg(theme.text_muted)),
+                        Span::styled(
+                            j.name().to_string(),
+                            Style::default()
+                                .fg(theme.text_normal)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    text.push(Line::from(vec![
+                        Span::styled("Status:   ", Style::default().fg(theme.text_muted)),
+                        Span::styled(
+                            status_text,
+                            Style::default()
+                                .fg(status_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    if !is_github {
+                        text.push(Line::from(vec![
+                            Span::styled("Stage:    ", Style::default().fg(theme.text_muted)),
+                            Span::styled(j.stage().to_string(), Style::default().fg(theme.purple)),
+                        ]));
+                    }
+                    if let Some(matrix) = j.matrix() {
+                        text.push(Line::from(vec![
+                            Span::styled("Matrix:   ", Style::default().fg(theme.text_muted)),
+                            Span::styled(matrix.to_string(), Style::default().fg(theme.text_muted)),
+                        ]));
+                    }
+                    if let Some(runner) = j.runner() {
+                        text.push(Line::from(vec![
+                            Span::styled("Runner:   ", Style::default().fg(theme.text_muted)),
+                            Span::styled(
+                                runner.to_string(),
+                                Style::default().fg(theme.text_normal),
+                            ),
+                        ]));
+                    }
+                    if let Some(dur) = j.duration_seconds() {
+                        let mins = dur / 60;
+                        let secs = dur % 60;
+                        text.push(Line::from(vec![
+                            Span::styled("Duration: ", Style::default().fg(theme.text_muted)),
+                            Span::styled(
+                                format!("{}m {}s", mins, secs),
+                                Style::default().fg(theme.text_normal),
+                            ),
+                        ]));
+                    }
+                    if !j.needs().is_empty() {
+                        text.push(Line::from(vec![
+                            Span::styled("Needs:    ", Style::default().fg(theme.text_muted)),
+                            Span::styled(j.needs().join(", "), Style::default().fg(theme.yellow)),
+                        ]));
+                    }
+                    text.push(Line::from(""));
+                }
+            }
+
             let stage_label = if is_github {
                 "Jobs Status:"
             } else {
@@ -2315,24 +1793,33 @@ pub(crate) fn render_tab_jobs(
             text.push(Line::from(vec![Span::styled(
                 stage_label,
                 Style::default()
-                    .fg(THEME.read().unwrap().header_fg)
+                    .fg(theme.header_fg)
                     .add_modifier(Modifier::BOLD),
             )]));
             text.push(Line::from(""));
-            super::helpers::append_stage_summaries(&mut text, &app.jobs.items);
-            f.render_widget(Paragraph::new(text).block(preview_block), detail_rect);
+            if is_github {
+                super::helpers::append_job_summaries(&mut text, &app.jobs.items);
+            } else {
+                super::helpers::append_stage_summaries(&mut text, &app.jobs.items);
+            }
+            f.render_widget(
+                Paragraph::new(text)
+                    .block(preview_block)
+                    .scroll((app.detail_scroll, 0)),
+                detail_rect,
+            );
         }
     } else {
-        f.render_widget(Paragraph::new("\n\n No jobs loaded.\n Press 'p' to manually enter a pipeline ID to fetch jobs for,\n or view a pipeline in Pipelines tab and press Enter.").alignment(Alignment::Center).block(main_block).style(Style::default().fg(THEME.read().unwrap().text_muted)), content_area);
+        f.render_widget(Paragraph::new("\n\n No jobs loaded.\n Press 'p' to manually enter a pipeline ID to fetch jobs for,\n or view a pipeline in Pipelines tab and press Enter.").alignment(Alignment::Center).block(main_block).style(Style::default().fg(theme.text_muted)), content_area);
         f.render_widget(
-            Paragraph::new("Select a job to view details...")
+            Paragraph::new("Select a job to view preview...")
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     }
@@ -2347,13 +1834,14 @@ pub(crate) fn render_tab_runners(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
     let icons = crate::config::ICONS.read().unwrap();
     if app.runners.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
             Paragraph::new(format!("\n\n {} Loading runners...", icons.label_loading))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
@@ -2361,10 +1849,10 @@ pub(crate) fn render_tab_runners(
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -2392,34 +1880,34 @@ pub(crate) fn render_tab_runners(
             let (status_text, status_color, bg_color) = match r.status.as_str() {
                 "online" => (
                     format!("{} ONLINE", icons.runner_online),
-                    THEME.read().unwrap().green,
-                    THEME.read().unwrap().green_bg,
+                    theme.green,
+                    theme.green_bg,
                 ),
                 "paused" => (
                     format!("{} PAUSED", icons.runner_paused),
-                    THEME.read().unwrap().yellow,
-                    THEME.read().unwrap().yellow_bg,
+                    theme.yellow,
+                    theme.yellow_bg,
                 ),
                 "offline" => (
                     format!("{} OFFLINE", icons.runner_offline),
-                    THEME.read().unwrap().red,
-                    THEME.read().unwrap().red_bg,
+                    theme.red,
+                    theme.red_bg,
                 ),
                 _ => (
                     format!("{} UNKNOWN", icons.status_unknown),
-                    THEME.read().unwrap().text_muted,
-                    THEME.read().unwrap().inactive_bg,
+                    theme.text_muted,
+                    theme.inactive_bg,
                 ),
             };
             let desc = r.description.as_deref().unwrap_or("No description");
             let mut row_cells = Vec::new();
             if app.is_column_visible(Tab::Runners, "ID") {
                 row_cells.push(super::helpers::render_fuzzy_cell(
-                    &r.id.to_string(),
+                    &format!("#{}", r.id),
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -2429,7 +1917,7 @@ pub(crate) fn render_tab_runners(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -2442,7 +1930,7 @@ pub(crate) fn render_tab_runners(
                     Style::default()
                         .fg(status_color)
                         .bg(if is_row_highlighted {
-                            THEME.read().unwrap().highlight_bg
+                            theme.highlight_bg
                         } else {
                             bg_color
                         })
@@ -2456,16 +1944,12 @@ pub(crate) fn render_tab_runners(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(if r.active {
-                        THEME.read().unwrap().green
-                    } else {
-                        THEME.read().unwrap().red
-                    }),
+                    Style::default().fg(if r.active { theme.green } else { theme.red }),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_row_highlighted {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else {
                 Style::default()
             };
@@ -2510,184 +1994,39 @@ pub(crate) fn render_tab_runners(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} Performance Dashboard ", icons.label_metrics))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             )
-            .border_style(Style::default().fg(THEME.read().unwrap().border));
+            .border_style(Style::default().fg(theme.border));
         if let Some(selected) = app.runners.state.selected() {
             if let Some(r) = filtered_runners.get(selected) {
-                let desc = r.description.as_deref().unwrap_or("None");
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Runner ID:   ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        r.id.to_string(),
-                        Style::default()
-                            .fg(THEME.read().unwrap().blue)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Description: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(desc, Style::default().fg(THEME.read().unwrap().text_normal)),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Status:      ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &r.status,
-                        Style::default()
-                            .fg(if r.status == "online" {
-                                THEME.read().unwrap().green
-                            } else {
-                                THEME.read().unwrap().red
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Active:      ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        r.active.to_string(),
-                        Style::default().fg(if r.active {
-                            THEME.read().unwrap().green
-                        } else {
-                            THEME.read().unwrap().red
-                        }),
-                    ),
-                ]));
-
-                text.push(Line::from(""));
-                text.push(Line::from(vec![Span::styled(
-                    format!("── {} Performance & Queue Metrics ──", icons.label_metrics),
-                    Style::default()
-                        .fg(THEME.read().unwrap().header_fg)
-                        .add_modifier(Modifier::BOLD),
-                )]));
-                text.push(Line::from(""));
-
-                let runner_hash = r.id;
-                let active_jobs = (runner_hash % 8) as usize + 1;
-                let max_capacity = ((runner_hash % 4) as usize + 2) * 4;
-                let queue_depth = (runner_hash % 5) as usize;
-                let utilization = (active_jobs * 100) / max_capacity;
-                let wait_time = (runner_hash % 50) as usize + 10;
-
-                let mut gauge_chars = String::new();
-                let filled = (active_jobs * 10) / max_capacity;
-                for idx in 0..10 {
-                    if idx < filled {
-                        gauge_chars.push('■');
-                    } else {
-                        gauge_chars.push('□');
-                    }
-                }
-
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Active Jobs: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("{}  ", gauge_chars),
-                        Style::default().fg(THEME.read().unwrap().green),
-                    ),
-                    Span::styled(
-                        format!("{}/{}", active_jobs, max_capacity),
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-
-                let util_color = if utilization > 80 {
-                    THEME.read().unwrap().red
-                } else if utilization > 50 {
-                    THEME.read().unwrap().yellow
-                } else {
-                    THEME.read().unwrap().green
-                };
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Utilization: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("{}%", utilization),
-                        Style::default().fg(util_color).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-
-                let q_color = if queue_depth > 3 {
-                    THEME.read().unwrap().red
-                } else if queue_depth > 0 {
-                    THEME.read().unwrap().yellow
-                } else {
-                    THEME.read().unwrap().green
-                };
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Queue Depth: ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("{} jobs waiting", queue_depth),
-                        Style::default().fg(q_color).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-
-                let wait_color = if wait_time > 45 {
-                    THEME.read().unwrap().red
-                } else if wait_time > 25 {
-                    THEME.read().unwrap().yellow
-                } else {
-                    THEME.read().unwrap().green
-                };
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Avg Wait:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("{} seconds", wait_time),
-                        Style::default().fg(wait_color),
-                    ),
-                ]));
-
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true }),
+                let doc = crate::entity_editor::build_runner_document(r);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_releases(
     f: &mut Frame,
     app: &mut App,
@@ -2697,13 +2036,17 @@ pub(crate) fn render_tab_releases(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     if app.releases.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
             Paragraph::new(format!("\n\n {} Loading releases...", icons.label_loading))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
@@ -2711,10 +2054,10 @@ pub(crate) fn render_tab_releases(
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -2759,7 +2102,7 @@ pub(crate) fn render_tab_releases(
                     is_row_highlighted,
                     false,
                     Style::default()
-                        .fg(THEME.read().unwrap().green)
+                        .fg(theme.green)
                         .add_modifier(Modifier::BOLD),
                     Alignment::Left,
                 ));
@@ -2770,7 +2113,7 @@ pub(crate) fn render_tab_releases(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -2780,7 +2123,7 @@ pub(crate) fn render_tab_releases(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().yellow),
+                    Style::default().fg(theme.yellow),
                     Alignment::Left,
                 ));
             }
@@ -2791,7 +2134,7 @@ pub(crate) fn render_tab_releases(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
@@ -2802,23 +2145,23 @@ pub(crate) fn render_tab_releases(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
-            if app.is_column_visible(Tab::Releases, "Description") {
+            if app.is_column_visible(Tab::Releases, "Release Notes") {
                 let desc = r.description.as_deref().unwrap_or("");
                 row_cells.push(super::helpers::render_fuzzy_cell(
                     &truncate(desc, 80),
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_muted),
+                    Style::default().fg(theme.text_muted),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_row_highlighted {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else {
                 Style::default()
             };
@@ -2848,8 +2191,8 @@ pub(crate) fn render_tab_releases(
             header_cells.push(Cell::from("Assets"));
             widths.push(Constraint::Length(12));
         }
-        if app.is_column_visible(Tab::Releases, "Description") {
-            header_cells.push(Cell::from("Description"));
+        if app.is_column_visible(Tab::Releases, "Release Notes") {
+            header_cells.push(Cell::from("Release Notes"));
             widths.push(Constraint::Fill(1));
         }
 
@@ -2867,119 +2210,39 @@ pub(crate) fn render_tab_releases(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} Details ", icons.label_details))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             )
-            .border_style(Style::default().fg(THEME.read().unwrap().border));
+            .border_style(Style::default().fg(theme.border));
         if let Some(selected) = app.releases.state.selected() {
             if let Some(r) = filtered_releases.get(selected) {
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Release: ",
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        &r.name,
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Tag:     ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &r.tag_name,
-                        Style::default()
-                            .fg(THEME.read().unwrap().green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Date:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &r.released_at,
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                if let Some(ref author) = r.author_name {
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Author:  ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(author, Style::default().fg(THEME.read().unwrap().blue)),
-                    ]));
-                }
-                if let Some(ref cid) = r.commit_id {
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Commit:  ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(
-                            truncate(cid, 8),
-                            Style::default().fg(THEME.read().unwrap().purple),
-                        ),
-                        Span::raw(" "),
-                        Span::styled(
-                            r.commit_title.as_deref().unwrap_or(""),
-                            Style::default().fg(THEME.read().unwrap().text_normal),
-                        ),
-                    ]));
-                }
-                if let Some(ref assets) = r.assets_link {
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Assets:  ",
-                            Style::default().fg(THEME.read().unwrap().text_muted),
-                        ),
-                        Span::styled(assets, Style::default().fg(THEME.read().unwrap().blue)),
-                    ]));
-                }
-                if let Some(ref desc) = r.description {
-                    if !desc.is_empty() {
-                        text.push(Line::from(""));
-                        text.push(Line::from(Span::styled(
-                            "Description:",
-                            Style::default()
-                                .fg(THEME.read().unwrap().header_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                        text.push(Line::from(desc.as_str()));
-                    }
-                }
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true }),
+                let doc = crate::entity_editor::build_release_document(r);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_todos(
     f: &mut Frame,
     app: &mut App,
@@ -2989,6 +2252,7 @@ pub(crate) fn render_tab_todos(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
     let icons = crate::config::ICONS.read().unwrap();
     if app.todos.items.is_empty() {
         let entity_label = if app.kind().is_github() {
@@ -3004,7 +2268,7 @@ pub(crate) fn render_tab_todos(
                 ))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
                 content_area,
             );
         } else {
@@ -3012,7 +2276,7 @@ pub(crate) fn render_tab_todos(
                 Paragraph::new(format!("\n\n {} No {}", icons.label_details, entity_label))
                     .alignment(Alignment::Center)
                     .block(main_block.clone())
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 content_area,
             );
         }
@@ -3021,10 +2285,10 @@ pub(crate) fn render_tab_todos(
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
@@ -3060,24 +2324,19 @@ pub(crate) fn render_tab_todos(
                 (
                     " NEW",
                     Style::default()
-                        .fg(THEME.read().unwrap().green)
+                        .fg(theme.green)
                         .add_modifier(Modifier::BOLD),
                 )
             } else {
-                (
-                    " READ",
-                    Style::default().fg(THEME.read().unwrap().text_muted),
-                )
+                (" READ", Style::default().fg(theme.text_muted))
             };
 
             let type_style = if n.target_type == "MergeRequest" {
                 Style::default()
-                    .fg(THEME.read().unwrap().purple)
+                    .fg(theme.purple)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default()
-                    .fg(THEME.read().unwrap().blue)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)
             };
 
             let mut row_cells = Vec::new();
@@ -3097,7 +2356,7 @@ pub(crate) fn render_tab_todos(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_muted),
+                    Style::default().fg(theme.text_muted),
                     Alignment::Left,
                 ));
             }
@@ -3112,12 +2371,17 @@ pub(crate) fn render_tab_todos(
                 ));
             }
             if app.is_column_visible(Tab::Todos, "ID") {
+                let prefix = if n.target_type == "MergeRequest" {
+                    "!"
+                } else {
+                    "#"
+                };
                 row_cells.push(super::helpers::render_fuzzy_cell(
-                    &format!("#{}", n.target_iid),
+                    &format!("{}{}", prefix, n.target_iid),
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                     Alignment::Left,
                 ));
             }
@@ -3127,7 +2391,7 @@ pub(crate) fn render_tab_todos(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().text_normal),
+                    Style::default().fg(theme.text_normal),
                     Alignment::Left,
                 ));
             }
@@ -3137,12 +2401,12 @@ pub(crate) fn render_tab_todos(
                     &app.search_query,
                     is_row_highlighted,
                     false,
-                    Style::default().fg(THEME.read().unwrap().yellow),
+                    Style::default().fg(theme.yellow),
                     Alignment::Left,
                 ));
             }
             let row_style = if is_row_highlighted {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else {
                 Style::default()
             };
@@ -3153,7 +2417,7 @@ pub(crate) fn render_tab_todos(
         let mut widths = Vec::new();
 
         if app.is_column_visible(Tab::Todos, "State") {
-            header_cells.push(Cell::from("State"));
+            header_cells.push(Cell::from(Line::from("State").alignment(Alignment::Center)));
             widths.push(Constraint::Length(6));
         }
         if app.is_column_visible(Tab::Todos, "Project") {
@@ -3191,112 +2455,39 @@ pub(crate) fn render_tab_todos(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} Details ", icons.label_details))
+            .title(format!(" {} Preview ", icons.label_details))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             )
-            .border_style(Style::default().fg(THEME.read().unwrap().border));
+            .border_style(Style::default().fg(theme.border));
         if let Some(selected) = app.todos.state.selected() {
             if let Some(n) = filtered_todos.get(selected) {
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Title:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &n.title,
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Project:  ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &n.project_path,
-                        Style::default().fg(THEME.read().unwrap().text_normal),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Target:   ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        format!("{} #{}", n.target_type, n.target_iid),
-                        Style::default().fg(THEME.read().unwrap().blue),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "State:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        if n.state == "unread" || n.state == "pending" {
-                            "NEW"
-                        } else {
-                            "READ"
-                        },
-                        Style::default().fg(if n.state == "unread" || n.state == "pending" {
-                            THEME.read().unwrap().green
-                        } else {
-                            THEME.read().unwrap().text_muted
-                        }),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Updated:  ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        time_ago(&n.updated_at),
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                text.push(Line::from(""));
-                if n.state == "unread" || n.state == "pending" {
-                    text.push(Line::from(Span::styled(
-                        " Press Enter to mark read and switch to item",
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                } else {
-                    text.push(Line::from(Span::styled(
-                        " Press Enter to switch to item",
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_muted)
-                            .add_modifier(Modifier::ITALIC),
-                    )));
-                }
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true }),
+                let doc = crate::entity_editor::build_todo_document(n);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select an item to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_milestones(
     f: &mut Frame,
     app: &mut App,
@@ -3306,6 +2497,10 @@ pub(crate) fn render_tab_milestones(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     if app.milestones.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
@@ -3315,7 +2510,7 @@ pub(crate) fn render_tab_milestones(
             ))
             .alignment(Alignment::Center)
             .block(main_block.clone())
-            .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+            .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
         f.render_widget(
@@ -3323,14 +2518,13 @@ pub(crate) fn render_tab_milestones(
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(format!(" {} Details ", icons.label_details))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .title(format!(" {} Preview ", icons.label_details))
+                        .border_style(Style::default().fg(theme.border)),
                 )
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             detail_rect,
         );
     } else {
-        let kind = app.kind();
         let mut filtered_milestones = App::filtered_milestones_list(
             &app.milestones.items,
             &app.search_query,
@@ -3356,7 +2550,7 @@ pub(crate) fn render_tab_milestones(
 
         let mut header_cells = Vec::new();
         let mut widths = Vec::new();
-        let cols = Tab::Milestones.columns(kind);
+        let cols = Tab::Milestones.columns(app.kind());
         for col in &cols {
             if app.is_column_visible(Tab::Milestones, col) {
                 header_cells.push(Cell::from(*col));
@@ -3380,11 +2574,11 @@ pub(crate) fn render_tab_milestones(
                     match *col {
                         "ID" => {
                             cells.push(super::helpers::render_fuzzy_cell(
-                                &m.iid.to_string(),
+                                &format!("%{}", m.iid),
                                 &app.search_query,
                                 is_selected,
                                 false,
-                                Style::default().fg(THEME.read().unwrap().text_normal),
+                                Style::default().fg(theme.text_normal),
                                 Alignment::Left,
                             ));
                         }
@@ -3395,7 +2589,7 @@ pub(crate) fn render_tab_milestones(
                                 is_selected,
                                 false,
                                 Style::default()
-                                    .fg(THEME.read().unwrap().text_normal)
+                                    .fg(theme.text_normal)
                                     .add_modifier(Modifier::BOLD),
                                 Alignment::Left,
                             ));
@@ -3405,11 +2599,11 @@ pub(crate) fn render_tab_milestones(
                                 (
                                     "ACTIVE",
                                     Style::default()
-                                        .fg(THEME.read().unwrap().green)
+                                        .fg(theme.green)
                                         .bg(if is_selected {
-                                            THEME.read().unwrap().highlight_bg
+                                            theme.highlight_bg
                                         } else {
-                                            THEME.read().unwrap().green_bg
+                                            theme.green_bg
                                         })
                                         .add_modifier(Modifier::BOLD),
                                 )
@@ -3417,11 +2611,11 @@ pub(crate) fn render_tab_milestones(
                                 (
                                     "CLOSED",
                                     Style::default()
-                                        .fg(THEME.read().unwrap().red)
+                                        .fg(theme.red)
                                         .bg(if is_selected {
-                                            THEME.read().unwrap().highlight_bg
+                                            theme.highlight_bg
                                         } else {
-                                            THEME.read().unwrap().red_bg
+                                            theme.red_bg
                                         })
                                         .add_modifier(Modifier::BOLD),
                                 )
@@ -3439,7 +2633,7 @@ pub(crate) fn render_tab_milestones(
                                 &app.search_query,
                                 is_selected,
                                 false,
-                                Style::default().fg(THEME.read().unwrap().blue),
+                                Style::default().fg(theme.blue),
                                 Alignment::Left,
                             ));
                         }
@@ -3450,7 +2644,7 @@ pub(crate) fn render_tab_milestones(
                                 &app.search_query,
                                 is_selected,
                                 false,
-                                Style::default().fg(THEME.read().unwrap().yellow),
+                                Style::default().fg(theme.yellow),
                                 Alignment::Left,
                             ));
                         }
@@ -3463,11 +2657,11 @@ pub(crate) fn render_tab_milestones(
                                             issues.iter().filter(|i| i.state == "closed").count();
                                         let pct = (closed as f32 / total as f32) * 100.0;
                                         let color = if pct <= 33.0 {
-                                            THEME.read().unwrap().red
+                                            theme.red
                                         } else if pct <= 66.0 {
-                                            THEME.read().unwrap().yellow
+                                            theme.yellow
                                         } else {
-                                            THEME.read().unwrap().green
+                                            theme.green
                                         };
                                         let bar_segments = 10;
                                         let filled_len = (closed * bar_segments) / total;
@@ -3481,12 +2675,12 @@ pub(crate) fn render_tab_milestones(
                                             color,
                                         )
                                     } else {
-                                        ("[░░░░░░░░░░] 0%".to_string(), THEME.read().unwrap().red)
+                                        ("[░░░░░░░░░░] 0%".to_string(), theme.red)
                                     }
                                 } else if app.selected_milestone_iid == Some(m.iid) {
-                                    ("Loading...".to_string(), THEME.read().unwrap().text_muted)
+                                    ("Loading...".to_string(), theme.text_muted)
                                 } else {
-                                    ("-".to_string(), THEME.read().unwrap().text_muted)
+                                    ("-".to_string(), theme.text_muted)
                                 };
                             cells.push(Cell::from(bar_text).style(Style::default().fg(color)));
                         }
@@ -3497,11 +2691,11 @@ pub(crate) fn render_tab_milestones(
                 }
             }
             let row_style = if is_selected {
-                Style::default().bg(THEME.read().unwrap().highlight_bg)
+                Style::default().bg(theme.highlight_bg)
             } else {
                 Style::default()
             };
-            Row::new(cells).style(row_style)
+            Row::new(cells).style(row_style).height(1)
         });
 
         if widths.is_empty() {
@@ -3518,154 +2712,45 @@ pub(crate) fn render_tab_milestones(
 
         let preview_block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {} Milestone Details ", icons.label_milestone))
+            .title(format!(" {} Preview ", icons.label_milestone))
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().text_muted)
+                    .fg(theme.text_muted)
                     .add_modifier(Modifier::BOLD),
             )
-            .border_style(Style::default().fg(THEME.read().unwrap().border));
+            .border_style(Style::default().fg(theme.border));
 
         if let Some(selected_idx) = app.milestones.state.selected() {
             if let Some(m) = filtered_milestones.get(selected_idx) {
-                let mut text = Vec::new();
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Title:       ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        &m.title,
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "State:       ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        m.state.to_uppercase(),
-                        Style::default()
-                            .fg(if m.state == "active" {
-                                THEME.read().unwrap().green
-                            } else {
-                                THEME.read().unwrap().red
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Start Date:  ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        m.start_date.as_deref().unwrap_or("N/A"),
-                        Style::default().fg(THEME.read().unwrap().blue),
-                    ),
-                ]));
-                text.push(Line::from(vec![
-                    Span::styled(
-                        "Due Date:    ",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    ),
-                    Span::styled(
-                        m.due_date.as_deref().unwrap_or("N/A"),
-                        Style::default().fg(THEME.read().unwrap().yellow),
-                    ),
-                ]));
-                if let Some(desc) = &m.description {
-                    if !desc.trim().is_empty() {
-                        text.push(Line::from(""));
-                        text.push(Line::from(Span::styled(
-                            "Description:",
-                            Style::default()
-                                .fg(THEME.read().unwrap().header_fg)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                        text.push(Line::from(desc.as_str()));
-                    }
-                }
-                text.push(Line::from(""));
-
-                if let Some(issues) = &app.selected_milestone_issues {
-                    let total = issues.len();
-                    let closed = issues.iter().filter(|i| i.state == "closed").count();
-                    let open = total - closed;
-
-                    text.push(Line::from(vec![
-                        Span::styled(
-                            "Issues Status: ",
-                            Style::default()
-                                .fg(THEME.read().unwrap().header_fg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{} Closed", closed),
-                            Style::default().fg(THEME.read().unwrap().green),
-                        ),
-                        Span::raw(" / "),
-                        Span::styled(
-                            format!("{} Open", open),
-                            Style::default().fg(THEME.read().unwrap().yellow),
-                        ),
-                        Span::raw(format!(" (Total {})", total)),
-                    ]));
-
-                    let pct = if total > 0 {
-                        (closed as f32 / total as f32) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let filled_len = if total > 0 { (closed * 20) / total } else { 0 };
-                    let bar = format!(
-                        "[{}{}] {:.1}%",
-                        "█".repeat(filled_len),
-                        "░".repeat(20 - filled_len),
-                        pct,
-                    );
-                    let progress_color = if pct <= 33.0 {
-                        THEME.read().unwrap().red
-                    } else if pct <= 66.0 {
-                        THEME.read().unwrap().yellow
-                    } else {
-                        THEME.read().unwrap().green
-                    };
-                    text.push(Line::from(Span::styled(
-                        bar,
-                        Style::default().fg(progress_color),
-                    )));
-                    text.push(Line::from(""));
-                } else {
-                    text.push(Line::from(Span::styled(
-                        "Loading issues details...",
-                        Style::default().fg(THEME.read().unwrap().text_muted),
-                    )));
-                }
-
-                f.render_widget(
-                    Paragraph::new(text)
-                        .block(preview_block)
-                        .wrap(ratatui::widgets::Wrap { trim: true }),
+                let is_github = app.is_github();
+                let issues = app
+                    .selected_milestone_issues
+                    .as_deref()
+                    .or_else(|| app.milestone_issues_cache.get(&m.iid).map(|v| v.as_slice()));
+                let doc = crate::entity_editor::build_milestone_document(m, issues, is_github);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
                     detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
             } else {
                 f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
         } else {
             f.render_widget(
-                Paragraph::new("Select a milestone to view details...")
+                Paragraph::new("Select an item to view preview...")
                     .block(preview_block)
-                    .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                    .style(Style::default().fg(theme.text_muted)),
                 detail_rect,
             );
         }
     }
 }
-
 pub(crate) fn render_tab_branches(
     f: &mut Frame,
     app: &mut App,
@@ -3675,13 +2760,17 @@ pub(crate) fn render_tab_branches(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
+    if super::render_edit_menu_if_active(f, app, detail_rect) {
+        return;
+    }
     let icons = crate::config::ICONS.read().unwrap();
     if app.branches.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
             Paragraph::new(format!("\n\n {} Loading branches...", icons.label_loading))
                 .alignment(Alignment::Center)
                 .block(main_block.clone())
-                .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+                .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
     } else {
@@ -3702,7 +2791,7 @@ pub(crate) fn render_tab_branches(
             let mut cells = Vec::new();
             if app.is_column_visible(Tab::Branches, "Name") {
                 cells.push(super::helpers::render_fuzzy_cell(
-                    &b.name,
+                    &format!("{} {}", icons.label_branch, b.name),
                     &app.search_query,
                     is_selected,
                     false,
@@ -3711,26 +2800,49 @@ pub(crate) fn render_tab_branches(
                 ));
             }
             if app.is_column_visible(Tab::Branches, "Default") {
-                let text = if b.default { "YES" } else { "NO" };
-                let style = if b.default {
-                    Style::default().fg(THEME.read().unwrap().green)
+                let cell = if b.default {
+                    Cell::from(Span::styled(
+                        format!(" {} YES ", icons.radio_on),
+                        Style::default()
+                            .fg(theme.green)
+                            .bg(if is_selected {
+                                theme.highlight_bg
+                            } else {
+                                theme.green_bg
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ))
                 } else {
-                    Style::default().fg(THEME.read().unwrap().text_muted)
+                    Cell::from(Span::styled(" NO ", Style::default().fg(theme.text_muted)))
                 };
-                cells.push(Cell::from(Span::styled(text, style)));
+                cells.push(cell);
             }
             if app.is_column_visible(Tab::Branches, "Protected") {
-                let text = if b.protected { "YES" } else { "NO" };
-                let style = if b.protected {
-                    Style::default().fg(THEME.read().unwrap().yellow)
+                let cell = if b.protected {
+                    Cell::from(Span::styled(
+                        format!(" \u{f023} YES "),
+                        Style::default()
+                            .fg(theme.yellow)
+                            .bg(if is_selected {
+                                theme.highlight_bg
+                            } else {
+                                theme.yellow_bg
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ))
                 } else {
-                    Style::default().fg(THEME.read().unwrap().text_muted)
+                    Cell::from(Span::styled(" NO ", Style::default().fg(theme.text_muted)))
                 };
-                cells.push(Cell::from(Span::styled(text, style)));
+                cells.push(cell);
             }
             if app.is_column_visible(Tab::Branches, "SHA") {
+                let sha_text = if b.commit_sha.is_empty() {
+                    "--".to_string()
+                } else {
+                    crate::utils::format::truncate(&b.commit_sha, 8)
+                };
                 cells.push(super::helpers::render_fuzzy_cell(
-                    &crate::utils::format::truncate(&b.commit_sha, 10),
+                    &sha_text,
                     &app.search_query,
                     is_selected,
                     false,
@@ -3747,9 +2859,9 @@ pub(crate) fn render_tab_branches(
             .filter(|c| app.is_column_visible(Tab::Branches, c))
             .map(|c| match *c {
                 "Name" => Constraint::Fill(1),
-                "Default" => Constraint::Length(10),
-                "Protected" => Constraint::Length(12),
-                "SHA" => Constraint::Length(14),
+                "Default" => Constraint::Length(12),
+                "Protected" => Constraint::Length(14),
+                "SHA" => Constraint::Length(12),
                 _ => Constraint::Fill(1),
             })
             .collect();
@@ -3761,7 +2873,6 @@ pub(crate) fn render_tab_branches(
                         .filter(|c| app.is_column_visible(Tab::Branches, c))
                         .map(|c| Cell::from(*c).style(header_style)),
                 )
-                .style(Style::default().add_modifier(Modifier::BOLD))
                 .height(1),
             )
             .block(main_block.clone())
@@ -3771,31 +2882,41 @@ pub(crate) fn render_tab_branches(
         f.render_stateful_widget(table, content_area, &mut app.branches.state);
 
         // Detail pane
+        let preview_block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {} Preview ", icons.label_branch))
+            .title_style(
+                Style::default()
+                    .fg(theme.text_muted)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .border_style(Style::default().fg(theme.border));
         if let Some(idx) = app.branches.state.selected() {
             if let Some(branch) = filtered.get(idx) {
-                let detail_text = format!(
-                    "Branch: {}\nDefault: {}\nProtected: {}\nCan Push: {}\nSHA: {}",
-                    branch.name,
-                    branch.default,
-                    branch.protected,
-                    branch.can_push,
-                    branch.commit_sha,
+                let doc = crate::entity_editor::build_branch_document(branch);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
+                    detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
                 );
-                let detail = Paragraph::new(detail_text)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} Branch Details ", icons.label_branch))
-                            .border_style(Style::default().fg(THEME.read().unwrap().border)),
-                    )
-                    .style(Style::default().fg(THEME.read().unwrap().text_normal))
-                    .scroll((app.detail_scroll, 0));
-                f.render_widget(detail, detail_rect);
+            } else {
+                f.render_widget(Paragraph::new("").block(preview_block), detail_rect);
             }
+        } else {
+            f.render_widget(
+                Paragraph::new("Select an item to view preview...")
+                    .block(preview_block)
+                    .style(Style::default().fg(theme.text_muted)),
+                detail_rect,
+            );
         }
     }
 }
-
 pub(crate) fn render_tab_environments(
     f: &mut Frame,
     app: &mut App,
@@ -3805,6 +2926,7 @@ pub(crate) fn render_tab_environments(
     highlight_style: Style,
     header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
     let icons = crate::config::ICONS.read().unwrap();
     if app.environments.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
         f.render_widget(
@@ -3814,7 +2936,7 @@ pub(crate) fn render_tab_environments(
             ))
             .alignment(Alignment::Center)
             .block(main_block.clone())
-            .style(Style::default().fg(THEME.read().unwrap().text_muted)),
+            .style(Style::default().fg(theme.text_muted)),
             content_area,
         );
     } else {
@@ -3872,7 +2994,7 @@ pub(crate) fn render_tab_environments(
                 let url = e.external_url.as_deref().unwrap_or("-");
                 cells.push(Cell::from(Span::styled(
                     url,
-                    Style::default().fg(THEME.read().unwrap().blue),
+                    Style::default().fg(theme.blue),
                 )));
             }
             Row::new(cells).style(row_style).height(1)
@@ -3898,7 +3020,6 @@ pub(crate) fn render_tab_environments(
                         .filter(|c| app.is_column_visible(Tab::Environments, c))
                         .map(|c| Cell::from(*c).style(header_style)),
                 )
-                .style(Style::default().add_modifier(Modifier::BOLD))
                 .height(1),
             )
             .block(main_block.clone())
@@ -3908,37 +3029,37 @@ pub(crate) fn render_tab_environments(
         f.render_stateful_widget(table, content_area, &mut app.environments.state);
 
         // Detail pane - show deployments if available
+        let preview_block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {} Preview ", icons.label_environment))
+            .title_style(
+                Style::default()
+                    .fg(theme.text_muted)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .border_style(Style::default().fg(theme.border));
         if app.deployments.items.is_empty() {
             if let Some(idx) = app.environments.state.selected() {
                 if let Some(env) = filtered.get(idx) {
-                    let last_deploy = env
-                        .last_deployment
-                        .as_ref()
-                        .map(|d| {
-                            format!(
-                                "Deployment #{}: {}\nRef: {}\nSHA: {}\nDate: {}",
-                                d.iid, d.status, d.ref_name, d.sha, d.created_at
-                            )
-                        })
-                        .unwrap_or_else(|| "No deployments".to_string());
-                    let detail_text = format!(
-                        "Environment: {}\nState: {}\nURL: {}\n\n{}",
-                        env.name,
-                        env.state,
-                        env.external_url.as_deref().unwrap_or("N/A"),
-                        last_deploy,
+                    let doc = crate::entity_editor::build_environment_document(env);
+                    super::inspector::render_entity_inspector(
+                        f,
+                        &doc,
+                        detail_rect,
+                        super::inspector::InspectorMode::ReadOnly {
+                            scroll: app.detail_scroll,
+                            title_suffix: "",
+                        },
+                        &app.label_colors,
                     );
-                    let detail = Paragraph::new(detail_text)
-                        .block(
-                            Block::default()
-                                .borders(Borders::ALL)
-                                .title(format!(" {} Environment Details ", icons.label_environment))
-                                .border_style(Style::default().fg(THEME.read().unwrap().border)),
-                        )
-                        .style(Style::default().fg(THEME.read().unwrap().text_normal))
-                        .scroll((app.detail_scroll, 0));
-                    f.render_widget(detail, detail_rect);
                 }
+            } else {
+                f.render_widget(
+                    Paragraph::new("Select an environment to view details...")
+                        .block(preview_block)
+                        .style(Style::default().fg(theme.text_muted)),
+                    detail_rect,
+                );
             }
         } else {
             // Show fetched deployments in the detail pane
@@ -3947,8 +3068,20 @@ pub(crate) fn render_tab_environments(
                 .items
                 .iter()
                 .map(|d| {
+                    let status_color = match d.status.as_str() {
+                        "success" => theme.green,
+                        "failed" => theme.red,
+                        "running" => theme.blue,
+                        "canceled" => theme.text_muted,
+                        _ => theme.text_muted,
+                    };
                     let cells = vec![
-                        Cell::from(Span::raw(d.status.as_str())),
+                        Cell::from(Span::styled(
+                            d.status.as_str(),
+                            Style::default()
+                                .fg(status_color)
+                                .add_modifier(Modifier::BOLD),
+                        )),
                         Cell::from(Span::raw(crate::utils::format::truncate(&d.ref_name, 20))),
                         Cell::from(Span::raw(crate::utils::format::truncate(&d.sha, 10))),
                         Cell::from(Span::raw(crate::utils::format::time_ago(&d.created_at))),
@@ -3975,7 +3108,7 @@ pub(crate) fn render_tab_environments(
                     Block::default()
                         .borders(Borders::ALL)
                         .title(format!(" {} Deployments ", icons.label_deployment))
-                        .border_style(Style::default().fg(THEME.read().unwrap().border)),
+                        .border_style(Style::default().fg(theme.border)),
                 )
                 .row_highlight_style(highlight_style);
             f.render_stateful_widget(deploy_table, detail_rect, &mut app.deployments.state);
@@ -3992,14 +3125,15 @@ pub(crate) fn render_tab_terminal(
     _highlight_style: Style,
     _header_style: Style,
 ) {
+    let theme = THEME.read().unwrap();
     let num_cmds = app.terminal_commands.len();
     let area = content_area;
     let base_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if app.focus_column_checklist {
-            THEME.read().unwrap().border
+            theme.border
         } else {
-            THEME.read().unwrap().border_focused
+            theme.border_focused
         }));
     let inner_rect = base_block.inner(area);
     let log_height = inner_rect.height as usize;
@@ -4039,7 +3173,7 @@ pub(crate) fn render_tab_terminal(
     };
     let custom_main_block = base_block.clone().title(block_title).title_style(
         Style::default()
-            .fg(THEME.read().unwrap().header_fg)
+            .fg(theme.header_fg)
             .add_modifier(Modifier::BOLD),
     );
 

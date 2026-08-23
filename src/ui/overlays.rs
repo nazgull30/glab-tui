@@ -1,5 +1,5 @@
 use super::diff::{centered_rect_fixed, centered_rect_min};
-use super::helpers::{get_label_color, highlight_fuzzy_match};
+use super::helpers::highlight_fuzzy_match;
 use super::modal::{clear_area, modal_area};
 use crate::app::SaveMenu;
 use crate::app::{App, Tab};
@@ -8,187 +8,52 @@ use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span},
+    text::{Line, Span, Text},
     widgets::{Block, BorderType, Borders, Cell, List, ListItem, ListState, Paragraph, Row, Table},
 };
+
+/// Word-wrap text to a target width, returning a multi-line `Text` suitable for
+/// a table cell. ratatui's `Table` expands the row height to fit multi-line
+/// cells, so wrapping the action text here prevents it from being clipped.
+fn wrap_cell_text(s: &str, width: u16) -> (Text<'static>, u16) {
+    let width = width.max(8);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for para in s.split('\n') {
+        if para.is_empty() {
+            lines.push(Line::from(String::new()));
+            continue;
+        }
+        let words: Vec<&str> = para.split(' ').collect();
+        let mut current = String::new();
+        for word in words {
+            if current.is_empty() {
+                current = word.to_string();
+            } else if current.chars().count() + 1 + word.chars().count() <= width as usize {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(Line::from(std::mem::take(&mut current)));
+                current = word.to_string();
+            }
+        }
+        lines.push(Line::from(current));
+    }
+    let count = lines.len().max(1) as u16;
+    (Text::from(lines), count)
+}
 
 pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
     app.overlay_stack.clear();
     let icons = ICONS.read().unwrap();
-    if let Some(menu) = &mut app.edit_menu {
-        let is_new_entity = menu.is_new();
-        let (body, edit_menu_area) = modal_area(f, &menu.title, 52, 48, 42, 8, size);
-        app.overlay_stack
-            .push((crate::app::OverlayKind::EditMenu, edit_menu_area));
-
-        let label_width = menu
-            .fields
-            .iter()
-            .map(|(l, _)| l.len())
-            .max()
-            .unwrap_or(18)
-            .max(18);
-
-        let items: Vec<ListItem> = menu
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(i, (label, val))| {
-                let is_selected = i == menu.selected_idx;
-                let item_bg = if is_selected {
-                    THEME.read().unwrap().highlight_bg
-                } else {
-                    THEME.read().unwrap().bg
-                };
-
-                let label_style = if is_selected {
-                    Style::default()
-                        .fg(THEME.read().unwrap().text_normal)
-                        .bg(item_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(THEME.read().unwrap().text_muted)
-                        .bg(item_bg)
-                };
-
-                let sep_style = if is_selected {
-                    Style::default()
-                        .fg(THEME.read().unwrap().text_normal)
-                        .bg(item_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(THEME.read().unwrap().text_muted)
-                        .bg(item_bg)
-                };
-
-                let mut val_spans = Vec::new();
-                if !val.is_empty() {
-                    let truncated = if val.len() > 50 {
-                        let mut s = val[..47].to_string();
-                        s.push_str("...");
-                        s
-                    } else {
-                        val.clone()
-                    };
-                    match label.as_str() {
-                        "Labels" => {
-                            let parts: Vec<&str> = truncated.split(',').collect();
-                            for (idx, part) in parts.iter().enumerate() {
-                                if idx > 0 {
-                                    val_spans.push(Span::styled(
-                                        ", ",
-                                        Style::default()
-                                            .fg(THEME.read().unwrap().text_normal)
-                                            .bg(item_bg),
-                                    ));
-                                }
-                                let trimmed = part.trim();
-                                let label_color = get_label_color(trimmed, &app.label_colors);
-                                let mut style = Style::default()
-                                    .fg(label_color)
-                                    .bg(item_bg)
-                                    .add_modifier(Modifier::BOLD);
-                                if is_selected {
-                                    style = style.add_modifier(Modifier::UNDERLINED);
-                                }
-                                val_spans.push(Span::styled(trimmed.to_string(), style));
-                            }
-                        }
-                        "Assignees" | "Reviewers" => {
-                            let parts: Vec<&str> = truncated.split(',').collect();
-                            for (idx, part) in parts.iter().enumerate() {
-                                if idx > 0 {
-                                    val_spans.push(Span::styled(
-                                        ", ",
-                                        Style::default()
-                                            .fg(THEME.read().unwrap().text_normal)
-                                            .bg(item_bg),
-                                    ));
-                                }
-                                let trimmed = part.trim();
-                                let mut style =
-                                    Style::default().fg(THEME.read().unwrap().blue).bg(item_bg);
-                                if is_selected {
-                                    style = style.add_modifier(Modifier::BOLD);
-                                }
-                                val_spans.push(Span::styled(trimmed.to_string(), style));
-                            }
-                        }
-                        _ => {
-                            let val_fg = match label.as_str() {
-                                "Milestone" => THEME.read().unwrap().purple,
-                                "Due Date" => THEME.read().unwrap().yellow,
-                                "Status (Draft/Ready)" | "Source Branch" | "Target Branch" => {
-                                    THEME.read().unwrap().purple
-                                }
-                                "Confidential" => {
-                                    if val.to_lowercase() == "yes" {
-                                        THEME.read().unwrap().red
-                                    } else {
-                                        THEME.read().unwrap().green
-                                    }
-                                }
-                                _ => THEME.read().unwrap().text_normal,
-                            };
-                            let mut style = Style::default().fg(val_fg).bg(item_bg);
-                            if is_selected {
-                                style = style.add_modifier(Modifier::BOLD);
-                            }
-                            val_spans.push(Span::styled(truncated, style));
-                        }
-                    }
-                }
-
-                let mut line_spans = vec![
-                    Span::styled(
-                        format!("  {:label_width$} ", label, label_width = label_width),
-                        label_style,
-                    ),
-                    Span::styled(format!(" {} ", icons.separator), sep_style),
-                ];
-                line_spans.extend(val_spans);
-                let line = Line::from(line_spans);
-
-                ListItem::new(line).style(Style::default().bg(item_bg))
-            })
-            .collect();
-
-        let submit_idx = menu.fields.len() + 1;
-        let all_items: Vec<ListItem> = if is_new_entity {
-            let is_submit_selected = menu.selected_idx == submit_idx;
-            let submit_bg = if is_submit_selected {
-                THEME.read().unwrap().border_focused
-            } else {
-                THEME.read().unwrap().bg
-            };
-            let submit_fg = if is_submit_selected {
-                THEME.read().unwrap().bg
-            } else {
-                THEME.read().unwrap().border_focused
-            };
-            let submit_line = Line::from(vec![Span::styled(
-                "          [ Submit ]          ",
-                Style::default()
-                    .fg(submit_fg)
-                    .bg(submit_bg)
-                    .add_modifier(Modifier::BOLD),
-            )]);
-            let mut v = items;
-            v.push(ListItem::new(
-                Line::from("").style(Style::default().bg(THEME.read().unwrap().bg)),
-            ));
-            v.push(ListItem::new(submit_line));
-            v
-        } else {
-            items
-        };
-
-        let list = List::new(all_items).style(Style::default().bg(THEME.read().unwrap().bg));
-        let mut state = menu.state.clone();
-        f.render_stateful_widget(list, body, &mut state);
-        menu.state = state;
+    let label_colors = app.label_colors.clone();
+    // EditMenu is rendered as a full-zoom interactive inspector in the detail
+    // pane (ui/mod.rs::render_edit_menu_if_active); register its area for mouse
+    // scroll/click handling so it participates in overlay z-ordering.
+    if app.edit_menu.is_some() {
+        if let Some(rect) = app.detail_rect {
+            app.overlay_stack
+                .push((crate::app::OverlayKind::EditMenu, rect));
+        }
     }
 
     if app.column_filter_context.is_none() {
@@ -235,7 +100,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                         .fg(border_color_search)
                         .bg(THEME.read().unwrap().bg),
                 )
-                .title(" Filter (press 'f' or '/' to focus) ");
+                .title(" Filter ");
 
             let search_text = if selector.is_filtering {
                 format!("{}▋", selector.search_query)
@@ -385,7 +250,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             .border_style(Style::default().fg(THEME.read().unwrap().border_focused))
             .style(Style::default().bg(THEME.read().unwrap().bg));
 
-        let area = centered_rect_min(60, 60, 28, 4, size);
+        let area = centered_rect_min(60, 60, 36, 6, size);
         clear_area(f, area);
         f.render_widget(block, area);
 
@@ -615,8 +480,13 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             },
             Shortcut {
                 category: "Global & Nav",
-                key: d(format!("q / {} / Esc", app.config.keybindings.global.quit)),
-                action: "Quit / Close overlay",
+                key: d(app.config.keybindings.global.quit.clone()),
+                action: "Quit program",
+            },
+            Shortcut {
+                category: "Global & Nav",
+                key: s("Esc"),
+                action: "Close active overlay",
             },
             Shortcut {
                 category: "Global & Nav",
@@ -633,6 +503,14 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                 category: "Issues",
                 key: d(format!("{}", app.config.keybindings.issues.select_issue)),
                 action: "Toggle issue selection (bulk edit with e)",
+            },
+            Shortcut {
+                category: "Issues",
+                key: d(format!(
+                    "{}",
+                    app.config.keybindings.issues.selection_toggle
+                )),
+                action: "Toggle select mode (paint selection while navigating)",
             },
             Shortcut {
                 category: "Issues",
@@ -673,7 +551,12 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             Shortcut {
                 category: "Merge Requests",
                 key: d(format!("{}", app.config.keybindings.mrs.select_mr)),
-                action: "Toggle MR/PR selection (bulk edit with e)",
+                action: "Toggle MR/PR selection (bulk edit/merge with e/m)",
+            },
+            Shortcut {
+                category: "Merge Requests",
+                key: d(format!("{}", app.config.keybindings.mrs.selection_toggle)),
+                action: "Toggle select mode (paint selection while navigating)",
             },
             Shortcut {
                 category: "Merge Requests",
@@ -1069,6 +952,16 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             },
             Shortcut {
                 category: "Diff View",
+                key: s("m"),
+                action: "Mark / unmark file (or directory) as reviewed",
+            },
+            Shortcut {
+                category: "Diff View",
+                key: s("M"),
+                action: "Hide / show reviewed files in the tree",
+            },
+            Shortcut {
+                category: "Diff View",
                 key: s("Enter / Space"),
                 action: "Expand file tree / Toggle zoom",
             },
@@ -1114,7 +1007,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             .border_type(BorderType::Double)
             .style(Style::default().bg(THEME.read().unwrap().bg));
 
-        let area = centered_rect_fixed(72, 30, size);
+        let area = centered_rect_fixed(90, 40, size);
         app.overlay_stack
             .push((crate::app::OverlayKind::Help, area));
 
@@ -1130,6 +1023,10 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             )
             .split(area);
 
+        // Action column width: inner table width minus the two fixed columns
+        // (16 + 18) and the inter-column spacing (2 gaps of 2).
+        let action_width = help_chunks[1].width.saturating_sub(16 + 18 + 4).max(8);
+
         let border_color = if app.help_search_query.is_empty() {
             THEME.read().unwrap().border
         } else {
@@ -1138,7 +1035,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
         let search_block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
-            .title(" Filter Shortcuts (Type to filter, Esc/Enter to exit) ")
+            .title(" Filter Shortcuts ")
             .title_style(
                 Style::default()
                     .fg(THEME.read().unwrap().text_muted)
@@ -1164,85 +1061,93 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             .block(search_block)
             .wrap(ratatui::widgets::Wrap { trim: true });
 
-        let rows: Vec<Row> = if app.help_search_query.is_empty() {
-            let mut result_rows = Vec::new();
-            let mut last_category = "";
-            for s in &filtered_shortcuts {
-                if s.category != last_category {
-                    if !last_category.is_empty() {
-                        result_rows.push(Row::new(vec![
-                            Cell::from(""),
-                            Cell::from(""),
-                            Cell::from(""),
-                        ])); // spacer
+        let rows: Vec<Row> =
+            if app.help_search_query.is_empty() {
+                let mut result_rows = Vec::new();
+                let mut last_category = "";
+                for s in &filtered_shortcuts {
+                    if s.category != last_category {
+                        if !last_category.is_empty() {
+                            result_rows.push(Row::new(vec![
+                                Cell::from(""),
+                                Cell::from(""),
+                                Cell::from(""),
+                            ])); // spacer
+                        }
+                        let (action_text, action_lines) = wrap_cell_text(s.action, action_width);
+                        result_rows.push(
+                            Row::new(vec![
+                                Cell::from(Span::styled(
+                                    s.category,
+                                    Style::default()
+                                        .fg(THEME.read().unwrap().purple)
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                Cell::from(Span::styled(
+                                    s.key.clone(),
+                                    Style::default()
+                                        .fg(THEME.read().unwrap().text_normal)
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                Cell::from(action_text.patch_style(
+                                    Style::default().fg(THEME.read().unwrap().text_normal),
+                                )),
+                            ])
+                            .height(action_lines),
+                        );
+                        last_category = s.category;
+                    } else {
+                        let (action_text, action_lines) = wrap_cell_text(s.action, action_width);
+                        result_rows.push(
+                            Row::new(vec![
+                                Cell::from(""),
+                                Cell::from(Span::styled(
+                                    s.key.clone(),
+                                    Style::default()
+                                        .fg(THEME.read().unwrap().text_normal)
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                Cell::from(action_text.patch_style(
+                                    Style::default().fg(THEME.read().unwrap().text_normal),
+                                )),
+                            ])
+                            .height(action_lines),
+                        );
                     }
-                    result_rows.push(Row::new(vec![
-                        Cell::from(Span::styled(
-                            s.category,
-                            Style::default()
-                                .fg(THEME.read().unwrap().purple)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            s.key.clone(),
-                            Style::default()
-                                .fg(THEME.read().unwrap().text_normal)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            s.action,
-                            Style::default().fg(THEME.read().unwrap().text_normal),
-                        )),
-                    ]));
-                    last_category = s.category;
-                } else {
-                    result_rows.push(Row::new(vec![
-                        Cell::from(""),
-                        Cell::from(Span::styled(
-                            s.key.clone(),
-                            Style::default()
-                                .fg(THEME.read().unwrap().text_normal)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            s.action,
-                            Style::default().fg(THEME.read().unwrap().text_normal),
-                        )),
-                    ]));
                 }
-            }
-            result_rows
-        } else {
-            let query = app.help_search_query.to_lowercase();
-            filtered_shortcuts
-                .iter()
-                .filter(|s| {
-                    s.category.to_lowercase().contains(&query)
-                        || s.key.to_lowercase().contains(&query)
-                        || s.action.to_lowercase().contains(&query)
-                })
-                .map(|s| {
-                    Row::new(vec![
-                        Cell::from(Span::styled(
-                            s.category,
-                            Style::default()
-                                .fg(THEME.read().unwrap().purple)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            s.key.clone(),
-                            Style::default()
-                                .fg(THEME.read().unwrap().text_normal)
-                                .add_modifier(Modifier::BOLD),
-                        )),
-                        Cell::from(Span::styled(
-                            s.action,
-                            Style::default().fg(THEME.read().unwrap().text_normal),
-                        )),
-                    ])
-                })
-                .collect()
-        };
+                result_rows
+            } else {
+                let query = app.help_search_query.to_lowercase();
+                filtered_shortcuts
+                    .iter()
+                    .filter(|s| {
+                        s.category.to_lowercase().contains(&query)
+                            || s.key.to_lowercase().contains(&query)
+                            || s.action.to_lowercase().contains(&query)
+                    })
+                    .map(|s| {
+                        let (action_text, action_lines) = wrap_cell_text(s.action, action_width);
+                        Row::new(vec![
+                            Cell::from(Span::styled(
+                                s.category,
+                                Style::default()
+                                    .fg(THEME.read().unwrap().purple)
+                                    .add_modifier(Modifier::BOLD),
+                            )),
+                            Cell::from(Span::styled(
+                                s.key.clone(),
+                                Style::default()
+                                    .fg(THEME.read().unwrap().text_normal)
+                                    .add_modifier(Modifier::BOLD),
+                            )),
+                            Cell::from(action_text.patch_style(
+                                Style::default().fg(THEME.read().unwrap().text_normal),
+                            )),
+                        ])
+                        .height(action_lines)
+                    })
+                    .collect()
+            };
 
         let widths = [
             Constraint::Length(16),
@@ -1271,7 +1176,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
         f.render_widget(table, help_chunks[1]);
     }
 
-    if app.focus_column_checklist {
+    if app.focus_column_checklist && app.selector.is_none() {
         let tab = app.active_tab;
         let kind = app.kind();
         let is_github = kind.is_github();
@@ -1280,15 +1185,265 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
 
         let group_cols: Vec<&str> = cols.iter().copied().collect();
 
-        let columns_list: Vec<(usize, &str)> = cols.iter().copied().enumerate().collect();
-
         let cols_end = cols.len();
         let group_end = cols_end + group_cols.len();
-        let themes = crate::config::all_theme_presets();
-        let theme_list_len = themes.len();
-        let width = 64;
-        let height =
-            (columns_list.len() + group_cols.len() + theme_list_len + 4 + 2 + 2 + 6 + 6) as u16;
+        let order_end = group_end + 2;
+        let page_size_idx = order_end;
+        let theme_idx = page_size_idx + 1;
+        let save_end = theme_idx + 1;
+
+        // Build the entire Configure view as one flat, scrollable list so the
+        // section headers scroll together with their items.
+        let mut lines: Vec<(Option<usize>, ListItem)> = Vec::new();
+        let mut active_line: Option<usize> = None;
+
+        let t = THEME.read().unwrap();
+
+        // COLUMNS header
+        lines.push((
+            None,
+            ListItem::new(format!("  {} COLUMNS", icons.label_columns)).style(
+                Style::default()
+                    .fg(t.header_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ));
+
+        for (i, col) in cols.iter().enumerate() {
+            let logical = i;
+            let checked = app.is_column_visible(tab, col);
+            let filter_count = app
+                .get_column_filter(tab, col)
+                .map(|s| s.len())
+                .filter(|&n| n > 0);
+            let text = if let Some(count) = filter_count {
+                format!(
+                    "  [{}] {} ({})",
+                    if checked { "x" } else { " " },
+                    col,
+                    count
+                )
+            } else {
+                format!("  [{}] {}", if checked { "x" } else { " " }, col)
+            };
+            let is_active = logical == active_idx;
+            if is_active {
+                active_line = Some(lines.len());
+            }
+            let style = if is_active {
+                Style::default()
+                    .fg(t.bg)
+                    .bg(t.border_focused)
+                    .add_modifier(Modifier::BOLD)
+            } else if checked {
+                Style::default().fg(t.text_normal)
+            } else {
+                Style::default().fg(t.text_muted)
+            };
+            lines.push((Some(logical), ListItem::new(text).style(style)));
+        }
+
+        // spacer
+        lines.push((None, ListItem::new("")));
+
+        // GROUP BY header
+        lines.push((
+            None,
+            ListItem::new(format!("  {} GROUP BY", icons.label_group))
+                .style(Style::default().fg(t.green).add_modifier(Modifier::BOLD)),
+        ));
+
+        for (j, col) in group_cols.iter().enumerate() {
+            let logical = cols_end + j;
+            let is_selected =
+                app.group_by_column.get(&tab).cloned().flatten().as_deref() == Some(col);
+            let text = format!(
+                "  {} {}",
+                if is_selected {
+                    &icons.radio_on
+                } else {
+                    &icons.radio_off
+                },
+                col
+            );
+            let is_active = logical == active_idx;
+            if is_active {
+                active_line = Some(lines.len());
+            }
+            let style = if is_active {
+                Style::default()
+                    .fg(t.bg)
+                    .bg(t.border_focused)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_selected {
+                Style::default().fg(t.green)
+            } else {
+                Style::default().fg(t.text_normal)
+            };
+            lines.push((Some(logical), ListItem::new(text).style(style)));
+        }
+
+        // spacer
+        lines.push((None, ListItem::new("")));
+
+        // ORDER header
+        lines.push((
+            None,
+            ListItem::new(format!("  {} ORDER", icons.label_order))
+                .style(Style::default().fg(t.yellow).add_modifier(Modifier::BOLD)),
+        ));
+
+        for (i, label) in ["Ascending", "Descending"].iter().enumerate() {
+            let logical = group_end + i;
+            let is_selected = app.group_ascending.get(&tab).copied().unwrap_or(true) == (i == 0);
+            let text = format!(
+                " {} {}",
+                if is_selected {
+                    &icons.radio_on
+                } else {
+                    &icons.radio_off
+                },
+                label
+            );
+            let is_active = logical == active_idx;
+            if is_active {
+                active_line = Some(lines.len());
+            }
+            let style = if is_active {
+                Style::default()
+                    .fg(t.bg)
+                    .bg(t.border_focused)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_selected {
+                Style::default().fg(t.yellow)
+            } else {
+                Style::default().fg(t.text_normal)
+            };
+            lines.push((Some(logical), ListItem::new(text).style(style)));
+        }
+
+        // spacer
+        lines.push((None, ListItem::new("")));
+
+        // Page Size — inline row (icon + label in header_fg, value in text_normal)
+        let is_page_size_active = active_idx == page_size_idx;
+        let page_size_value = if app.editing_page_size {
+            format!("[ {}| ]", app.page_size_input)
+        } else {
+            format!("[ {} ]", app.page_size)
+        };
+        let page_size_style = if app.editing_page_size {
+            Style::default()
+                .fg(t.bg)
+                .bg(t.green)
+                .add_modifier(Modifier::BOLD)
+        } else if is_page_size_active {
+            Style::default()
+                .fg(t.bg)
+                .bg(t.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_normal)
+        };
+        let page_size_line = if is_page_size_active || app.editing_page_size {
+            Line::from(Span::styled(
+                format!(
+                    " {} Page Size   {} ",
+                    icons.label_page_size, page_size_value
+                ),
+                page_size_style,
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} Page Size ", icons.label_page_size),
+                    Style::default()
+                        .fg(t.header_fg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(page_size_value, Style::default().fg(t.text_normal)),
+            ])
+        };
+        if is_page_size_active {
+            active_line = Some(lines.len());
+        }
+        lines.push((
+            Some(page_size_idx),
+            ListItem::new(page_size_line).style(page_size_style),
+        ));
+
+        // Theme — inline row (icon + label in purple, value aligned with Page Size)
+        let current_theme_name = app.config.theme_preset.as_deref().unwrap_or("default");
+        let is_theme_active = active_idx == theme_idx;
+        let theme_value = format!("[ {} ]", current_theme_name);
+        let theme_style = if is_theme_active {
+            Style::default()
+                .fg(t.bg)
+                .bg(t.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_normal)
+        };
+        let theme_line = if is_theme_active {
+            Line::from(Span::styled(
+                format!(" {} Theme     {} ", icons.label_theme, theme_value),
+                theme_style,
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} Theme     ", icons.label_theme),
+                    Style::default().fg(t.purple).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(theme_value, Style::default().fg(t.text_normal)),
+            ])
+        };
+        if is_theme_active {
+            active_line = Some(lines.len());
+        }
+        lines.push((
+            Some(theme_idx),
+            ListItem::new(theme_line).style(theme_style),
+        ));
+
+        // spacer
+        lines.push((None, ListItem::new("")));
+
+        // Save button — no header, centered in the inner area
+        let is_save_selected = active_idx == save_end;
+        let width: u16 = 64;
+        let inner_w = width.saturating_sub(2) as usize; // -2 for borders
+        let save_label = format!("{} Save View", icons.label_save);
+        let save_visible_width = save_label.chars().count();
+        let save_left_pad = (inner_w.saturating_sub(save_visible_width)) / 2;
+        let save_button_text = format!("{:pad$}{}", "", save_label, pad = save_left_pad);
+        let save_button_style = if is_save_selected {
+            Style::default()
+                .fg(t.bg)
+                .bg(t.border_focused)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.text_muted)
+        };
+        if is_save_selected {
+            active_line = Some(lines.len());
+        }
+        lines.push((
+            Some(save_end),
+            ListItem::new(save_button_text).style(save_button_style),
+        ));
+
+        drop(t);
+
+        // Grow the popup with content, but cap it so the whole list scrolls
+        // within the available terminal height (headers included).
+        let content_len = lines.len() as u16;
+        // +2 accounts for the block's top/bottom border so inner_area has room
+        // for every item without clipping the save button.
+        let height = content_len
+            .saturating_add(2)
+            .max(18)
+            .min(size.height.saturating_sub(2));
         let area = centered_rect_fixed(width, height, size);
         app.overlay_stack
             .push((crate::app::OverlayKind::Configure, area));
@@ -1302,10 +1457,6 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                 icons.label_configure,
                 tab.title(kind)
             ))
-            .title_bottom(Span::styled(
-                " Space: toggle · Enter: filter/set · J/K: jump · Esc: close ",
-                Style::default().fg(THEME.read().unwrap().text_muted),
-            ))
             .title_style(
                 Style::default()
                     .fg(THEME.read().unwrap().border_focused)
@@ -1317,277 +1468,10 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
 
         let inner_area = checklist_block.inner(area);
 
-        let order_end = group_end + 2;
-        let page_size_idx = order_end;
-        let theme_start = page_size_idx + 1;
-        let theme_end = theme_start + themes.len();
-        let save_end = theme_end;
-
-        let mut constraints: Vec<Constraint> = Vec::new();
-        constraints.push(Constraint::Length(1)); // COLUMNS header
-        constraints.push(Constraint::Length(columns_list.len() as u16));
-        constraints.push(Constraint::Length(1)); // spacer
-        constraints.push(Constraint::Length(1)); // GROUP BY header
-        constraints.push(Constraint::Length(group_cols.len() as u16));
-        constraints.push(Constraint::Length(1)); // spacer
-        constraints.push(Constraint::Length(1)); // ORDER header
-        constraints.push(Constraint::Length(2));
-        constraints.push(Constraint::Length(1)); // spacer
-        constraints.push(Constraint::Length(1)); // PAGE SIZE header
-        constraints.push(Constraint::Length(1)); // PAGE SIZE value
-        constraints.push(Constraint::Length(1)); // spacer
-        constraints.push(Constraint::Length(1)); // THEME header
-        constraints.push(Constraint::Length(themes.len() as u16));
-        constraints.push(Constraint::Length(1)); // spacer
-        constraints.push(Constraint::Length(1)); // SAVE header
-        constraints.push(Constraint::Length(1)); // SAVE button
-
-        let popup_layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(constraints)
-            .split(inner_area);
-
-        let mut chunk_idx = 0;
-
-        let columns_header = Paragraph::new(format!("  {} COLUMNS", icons.label_columns)).style(
-            Style::default()
-                .fg(THEME.read().unwrap().header_fg)
-                .add_modifier(Modifier::BOLD),
-        );
-        f.render_widget(columns_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let col_items: Vec<ListItem> = columns_list
-            .iter()
-            .map(|&(orig_idx, col)| {
-                let checked = app.is_column_visible(tab, col);
-                let filter_count = app
-                    .get_column_filter(tab, col)
-                    .map(|s| s.len())
-                    .filter(|&n| n > 0);
-                let text = if let Some(count) = filter_count {
-                    format!(
-                        "  [{}] {} ({})",
-                        if checked { "x" } else { " " },
-                        col,
-                        count
-                    )
-                } else {
-                    format!("  [{}] {}", if checked { "x" } else { " " }, col)
-                };
-                let is_active = orig_idx == active_idx;
-                let style = if is_active {
-                    Style::default()
-                        .fg(THEME.read().unwrap().bg)
-                        .bg(THEME.read().unwrap().border_focused)
-                        .add_modifier(Modifier::BOLD)
-                } else if checked {
-                    Style::default().fg(THEME.read().unwrap().text_normal)
-                } else {
-                    Style::default().fg(THEME.read().unwrap().text_muted)
-                };
-                ListItem::new(text).style(style)
-            })
-            .collect();
-        f.render_widget(List::new(col_items), popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        chunk_idx += 1; // spacer
-
-        let group_header = Paragraph::new(format!("  {} GROUP BY", icons.label_group)).style(
-            Style::default()
-                .fg(THEME.read().unwrap().green)
-                .add_modifier(Modifier::BOLD),
-        );
-        f.render_widget(group_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let group_items: Vec<ListItem> = group_cols
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                let flat_idx = cols_end + i;
-                let is_selected =
-                    app.group_by_column.get(&tab).cloned().flatten().as_deref() == Some(col);
-                let text = format!(
-                    "  {} {}",
-                    if is_selected {
-                        &icons.radio_on
-                    } else {
-                        &icons.radio_off
-                    },
-                    col
-                );
-                let is_active = flat_idx == active_idx;
-                let style = if is_active {
-                    Style::default()
-                        .fg(THEME.read().unwrap().bg)
-                        .bg(THEME.read().unwrap().border_focused)
-                        .add_modifier(Modifier::BOLD)
-                } else if is_selected {
-                    Style::default().fg(THEME.read().unwrap().green)
-                } else {
-                    Style::default().fg(THEME.read().unwrap().text_normal)
-                };
-                ListItem::new(text).style(style)
-            })
-            .collect();
-        f.render_widget(List::new(group_items), popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        chunk_idx += 1; // spacer
-
-        let order_header = Paragraph::new(format!("  {} ORDER", icons.label_order)).style(
-            Style::default()
-                .fg(THEME.read().unwrap().yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-        f.render_widget(order_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let order_items: Vec<ListItem> = ["Ascending", "Descending"]
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let flat_idx = group_end + i;
-                let is_selected =
-                    app.group_ascending.get(&tab).copied().unwrap_or(true) == (i == 0);
-                let text = format!(
-                    " {} {}",
-                    if is_selected {
-                        &icons.radio_on
-                    } else {
-                        &icons.radio_off
-                    },
-                    label
-                );
-                let is_active = flat_idx == active_idx;
-                let style = if is_active {
-                    Style::default()
-                        .fg(THEME.read().unwrap().bg)
-                        .bg(THEME.read().unwrap().border_focused)
-                        .add_modifier(Modifier::BOLD)
-                } else if is_selected {
-                    Style::default().fg(THEME.read().unwrap().yellow)
-                } else {
-                    Style::default().fg(THEME.read().unwrap().text_normal)
-                };
-                ListItem::new(text).style(style)
-            })
-            .collect();
-        f.render_widget(List::new(order_items), popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        chunk_idx += 1; // spacer
-
-        // Page Size
-        let page_size_header = Paragraph::new(format!(" {} PAGE SIZE", icons.label_page_size))
-            .style(
-                Style::default()
-                    .fg(THEME.read().unwrap().header_fg)
-                    .add_modifier(Modifier::BOLD),
-            );
-        f.render_widget(page_size_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let is_page_size_active = active_idx == page_size_idx;
-        let page_size_text = if app.editing_page_size {
-            format!("   [ {}| ]", app.page_size_input)
-        } else if is_page_size_active {
-            format!("   [ {} ]", app.page_size)
-        } else {
-            format!("   {}", app.page_size)
-        };
-        let page_size_style = if app.editing_page_size {
-            Style::default()
-                .fg(THEME.read().unwrap().bg)
-                .bg(THEME.read().unwrap().green)
-                .add_modifier(Modifier::BOLD)
-        } else if is_page_size_active {
-            Style::default()
-                .fg(THEME.read().unwrap().bg)
-                .bg(THEME.read().unwrap().border_focused)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(THEME.read().unwrap().text_normal)
-        };
-        let page_size_paragraph = Paragraph::new(page_size_text)
-            .style(page_size_style)
-            .alignment(Alignment::Center);
-        f.render_widget(page_size_paragraph, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        chunk_idx += 1; // spacer
-
-        let theme_header = Paragraph::new(format!("  {} THEME", icons.label_theme)).style(
-            Style::default()
-                .fg(THEME.read().unwrap().purple)
-                .add_modifier(Modifier::BOLD),
-        );
-        f.render_widget(theme_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let theme_items: Vec<ListItem> = themes
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let flat_idx = theme_start + i;
-                let is_selected = app.config.theme_preset.as_deref().unwrap_or("default") == *name;
-                let text = format!(
-                    " {} {}",
-                    if is_selected {
-                        &icons.radio_on
-                    } else {
-                        &icons.radio_off
-                    },
-                    name
-                );
-                let is_active = flat_idx == active_idx;
-                let style = if is_active {
-                    Style::default()
-                        .fg(THEME.read().unwrap().bg)
-                        .bg(THEME.read().unwrap().border_focused)
-                        .add_modifier(Modifier::BOLD)
-                } else if is_selected {
-                    Style::default().fg(THEME.read().unwrap().purple)
-                } else {
-                    Style::default().fg(THEME.read().unwrap().text_normal)
-                };
-                ListItem::new(text).style(style)
-            })
-            .collect();
-        f.render_widget(List::new(theme_items), popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        chunk_idx += 1; // spacer
-
-        // Save button
-        let save_header = Paragraph::new(" SAVE").style(
-            Style::default()
-                .fg(THEME.read().unwrap().header_fg)
-                .add_modifier(Modifier::BOLD),
-        );
-        f.render_widget(save_header, popup_layout[chunk_idx]);
-        chunk_idx += 1;
-
-        let is_save_selected = active_idx == save_end;
-        let save_button_text = if is_save_selected {
-            format!(" › {} Save View ‹", icons.label_save)
-        } else {
-            format!("   {} Save View", icons.label_save)
-        };
-        let save_button_style = if is_save_selected {
-            Style::default()
-                .fg(THEME.read().unwrap().bg)
-                .bg(THEME.read().unwrap().border_focused)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(THEME.read().unwrap().text_normal)
-        };
-        let save_button = Paragraph::new(save_button_text)
-            .style(save_button_style)
-            .alignment(Alignment::Center);
-        f.render_widget(save_button, popup_layout[chunk_idx]);
+        let items: Vec<ListItem> = lines.into_iter().map(|(_, li)| li).collect();
+        let mut state = ListState::default();
+        state.select(active_line);
+        f.render_stateful_widget(List::new(items), inner_area, &mut state);
 
         // Save submenu
         if app.save_menu_open {
@@ -1652,20 +1536,9 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
     // Render value-based column filter selector as overlay on configure view
     if app.focus_column_checklist && app.column_filter_context.is_some() {
         if let Some(selector) = &mut app.selector {
-            let block = Block::default()
-                .title(format!(" {} ", selector.title))
-                .title_style(
-                    Style::default()
-                        .fg(THEME.read().unwrap().header_fg)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(THEME.read().unwrap().border_focused))
-                .style(Style::default().bg(THEME.read().unwrap().bg));
-
-            let area = centered_rect_fixed(44, 44, size);
+            let (body, selector_area) = modal_area(f, &selector.title, 50, 60, 34, 6, size);
             app.overlay_stack
-                .push((crate::app::OverlayKind::ColumnFilter, area));
+                .push((crate::app::OverlayKind::ColumnFilter, selector_area));
 
             let constraints = vec![
                 Constraint::Length(3), // Search/Filter
@@ -1674,9 +1547,8 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .margin(1)
                 .constraints(constraints)
-                .split(area);
+                .split(body);
 
             let (search_chunk, list_chunk) = (chunks[0], chunks[1]);
 
@@ -1692,7 +1564,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                         .fg(border_color_search)
                         .bg(THEME.read().unwrap().bg),
                 )
-                .title(" Filter (press 'f' or '/' to focus) ");
+                .title(" Filter ");
 
             let search_text = if selector.is_filtering {
                 format!("{}▋", selector.search_query)
@@ -1705,240 +1577,351 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                 .block(search_block)
                 .style(Style::default().fg(THEME.read().unwrap().text_normal));
 
-            clear_area(f, area);
-            f.render_widget(block, area);
             f.render_widget(search_p, search_chunk);
 
-            // Render items list
-            let items_list = selector.get_filtered_items_with_indices();
-            let items: Vec<ListItem> = items_list
-                .iter()
-                .enumerate()
-                .map(|(i, (item, indices))| {
-                    let is_selected = selector.selected_items.contains(item);
-
-                    let marker = if is_selected {
-                        format!(" {} ", icons.check_on)
-                    } else {
-                        format!(" {} ", icons.check_off)
-                    };
-                    let marker_color = if is_selected {
-                        THEME.read().unwrap().green
-                    } else {
-                        THEME.read().unwrap().text_muted
-                    };
-
-                    let item_bg = if i == selector.cursor_idx {
-                        THEME.read().unwrap().highlight_bg
-                    } else {
-                        THEME.read().unwrap().bg
-                    };
-
-                    let style = if i == selector.cursor_idx {
+            let filtered_items = selector.get_filtered_items_with_indices();
+            if filtered_items.is_empty() {
+                let p = Paragraph::new("\n  No matching options found.")
+                    .style(
                         Style::default()
-                            .bg(item_bg)
-                            .fg(THEME.read().unwrap().text_normal)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                            .fg(THEME.read().unwrap().text_normal)
-                            .bg(item_bg)
-                    };
+                            .fg(THEME.read().unwrap().text_muted)
+                            .bg(THEME.read().unwrap().bg)
+                            .add_modifier(Modifier::ITALIC),
+                    )
+                    .wrap(ratatui::widgets::Wrap { trim: true });
+                f.render_widget(p, list_chunk);
+            } else {
+                let items: Vec<ListItem> = filtered_items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (item, indices))| {
+                        let is_selected = selector.selected_items.contains(item);
 
-                    let highlight_style = if i == selector.cursor_idx {
-                        Style::default()
-                            .bg(item_bg)
-                            .fg(THEME.read().unwrap().yellow)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                            .fg(THEME.read().unwrap().yellow)
-                            .bg(item_bg)
-                            .add_modifier(Modifier::BOLD)
-                    };
+                        let marker = if is_selected {
+                            format!(" {} ", icons.check_on)
+                        } else {
+                            format!(" {} ", icons.check_off)
+                        };
+                        let marker_color = if is_selected {
+                            THEME.read().unwrap().green
+                        } else {
+                            THEME.read().unwrap().text_muted
+                        };
 
-                    let mut line_spans = vec![Span::styled(
-                        marker,
-                        Style::default()
-                            .fg(marker_color)
-                            .bg(item_bg)
-                            .add_modifier(Modifier::BOLD),
-                    )];
+                        let item_bg = if i == selector.cursor_idx {
+                            THEME.read().unwrap().highlight_bg
+                        } else {
+                            THEME.read().unwrap().bg
+                        };
 
-                    if let Some(indices) = indices {
-                        line_spans.extend(highlight_fuzzy_match(
-                            item,
-                            indices,
-                            style,
-                            highlight_style,
-                        ));
-                    } else {
-                        line_spans.push(Span::styled(item.clone(), style));
-                    }
+                        let style = if i == selector.cursor_idx {
+                            Style::default()
+                                .bg(item_bg)
+                                .fg(THEME.read().unwrap().text_normal)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(THEME.read().unwrap().text_normal)
+                                .bg(item_bg)
+                        };
 
-                    ListItem::new(vec![Line::from(line_spans)]).style(Style::default().bg(item_bg))
-                })
-                .collect();
+                        let highlight_style = if i == selector.cursor_idx {
+                            Style::default()
+                                .bg(item_bg)
+                                .fg(THEME.read().unwrap().yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                                .fg(THEME.read().unwrap().yellow)
+                                .bg(item_bg)
+                                .add_modifier(Modifier::BOLD)
+                        };
 
-            let list = List::new(items).style(Style::default().bg(THEME.read().unwrap().bg));
-            let mut state = selector.state.clone();
-            f.render_stateful_widget(list, list_chunk, &mut state);
-            selector.state = state;
+                        let mut line_spans = vec![Span::styled(
+                            marker,
+                            Style::default()
+                                .fg(marker_color)
+                                .bg(item_bg)
+                                .add_modifier(Modifier::BOLD),
+                        )];
+
+                        if let Some(indices) = indices {
+                            line_spans.extend(highlight_fuzzy_match(
+                                item,
+                                indices,
+                                style,
+                                highlight_style,
+                            ));
+                        } else {
+                            line_spans.push(Span::styled(item.clone(), style));
+                        }
+
+                        ListItem::new(vec![Line::from(line_spans)])
+                            .style(Style::default().bg(item_bg))
+                    })
+                    .collect();
+
+                let list = List::new(items).style(Style::default().bg(THEME.read().unwrap().bg));
+                let mut state = selector.state.clone();
+                f.render_stateful_widget(list, list_chunk, &mut state);
+                selector.state = state;
+            }
         }
     }
 
-    if let Some(confirm) = &app.confirm_popup {
-        let kind = app.kind();
-        let (title, message) = match confirm {
-            crate::app::ConfirmAction::DeleteMilestone(iid) => (
-                format!(" {} Delete Milestone? ", icons.action_delete),
-                format!("Are you sure you want to delete milestone #{}?", iid),
-            ),
-            crate::app::ConfirmAction::DeleteRelease(tag_name) => (
-                format!(" {} Delete Release? ", icons.action_delete),
-                format!("Are you sure you want to delete release {}?", tag_name),
-            ),
-            crate::app::ConfirmAction::DeleteBranch(branch_name) => (
-                format!(" {} Delete Branch? ", icons.action_delete),
-                format!("Are you sure you want to delete branch '{}'?", branch_name),
-            ),
-            crate::app::ConfirmAction::CloseIssue(iid) => (
-                format!(" {} Close Issue? ", icons.action_close),
-                format!("Are you sure you want to close issue #{}?", iid),
-            ),
-            crate::app::ConfirmAction::DeleteIssue(iid) => (
-                format!(" {} Delete Issue? ", icons.action_delete),
-                format!(
-                    "Are you sure you want to delete issue #{}? This action is permanent.",
-                    iid
-                ),
-            ),
-            crate::app::ConfirmAction::CloseMr(iid) => {
-                let mr = kind.term("mr");
-                let mr_short = kind.term("mr_short");
-                (
-                    format!(" {} Close {mr}? ", icons.action_close),
-                    format!("Are you sure you want to close {mr_short} #{}?", iid),
-                )
-            }
-            crate::app::ConfirmAction::DeleteMr(iid) => {
-                let mr = kind.term("mr");
-                let mr_short = kind.term("mr_short");
-                (
-                    format!(" {} Delete {mr}? ", icons.action_delete),
-                    format!(
-                        "Are you sure you want to delete {mr_short} #{}? This action is permanent.",
-                        iid
-                    ),
-                )
-            }
-            crate::app::ConfirmAction::MergeMr(iid) => {
-                let mr = kind.term("mr");
-                let mr_short = kind.term("mr_short");
-                (
-                    format!(" {} Merge {mr}? ", icons.action_merge),
-                    format!("Are you sure you want to merge {mr_short} #{}?", iid),
-                )
-            }
-            crate::app::ConfirmAction::RevokeMr(iid) => (
-                format!(" {} Revoke Approval? ", icons.action_review),
-                format!(
-                    "Are you sure you want to revoke your approval on MR #{}?",
-                    iid
-                ),
-            ),
-            crate::app::ConfirmAction::RebaseMr(iid) => {
-                let mr_short = kind.term("mr_short");
-                // GitLab refers to merge requests as `!N`, GitHub to pull
-                // requests as `#N` -- match whichever host we're on.
-                let marker = if kind.is_github() { "#" } else { "!" };
-                let target = app
-                    .mrs
-                    .items
-                    .iter()
-                    .find(|m| m.iid == *iid)
-                    .map(|m| m.target_branch.as_str())
-                    .unwrap_or("target");
-                (
-                    format!(" {} Rebase {mr_short}? ", icons.merge_rebase),
-                    format!("Rebase {marker}{iid} onto {target}?"),
-                )
-            }
-            crate::app::ConfirmAction::SubmitReview(_) => (
-                format!(" {} Submit Review? ", icons.action_review),
-                "You have pending draft comments. Would you like to submit your review now?"
-                    .to_string(),
-            ),
+    if let Some(dialog) = &app.submit_dialog {
+        let theme = THEME.read().unwrap();
+        let icon =
+            match dialog.action {
+                crate::app::ConfirmAction::DeleteMilestone(_)
+                | crate::app::ConfirmAction::DeleteRelease(_)
+                | crate::app::ConfirmAction::DeleteBranch(_)
+                | crate::app::ConfirmAction::DeleteIssue(_)
+                | crate::app::ConfirmAction::DeleteMr(_) => icons.action_delete.clone(),
+                crate::app::ConfirmAction::CloseIssue(_)
+                | crate::app::ConfirmAction::CloseMr(_)
+                | crate::app::ConfirmAction::CloseMilestone(_) => icons.action_close.clone(),
+                crate::app::ConfirmAction::ReopenIssue(_)
+                | crate::app::ConfirmAction::ReopenMr(_)
+                | crate::app::ConfirmAction::ReopenMilestone(_) => icons.action_reopen.clone(),
+                crate::app::ConfirmAction::MergeMr(_)
+                | crate::app::ConfirmAction::BulkMergeMrs(_) => icons.action_merge.clone(),
+                crate::app::ConfirmAction::RevokeMr(_)
+                | crate::app::ConfirmAction::SubmitReview(_) => icons.action_review.clone(),
+                crate::app::ConfirmAction::RebaseMr(_) => icons.merge_rebase.clone(),
+            };
+        let option_rows = dialog.options.len();
+
+        let title = format!(" {} {} ", icon, dialog.title);
+        let mut body_lines = if dialog.body.is_empty() {
+            0
+        } else {
+            textwrap(&dialog.body, 56).len() + 1 // text + leading blank line
         };
+        if option_rows > 0 {
+            body_lines += 1; // +1 gap before options
+        }
+        let option_rows = dialog.options.len();
+        let button_height: u16 = 1; // label only (no top/bottom borders)
+        // [border top] + [pad] + body + options + [separator] + [buttons]
+        let mut dialog_height =
+            (2u16 + 1 + body_lines as u16 + option_rows as u16 + 1 + button_height) as u16;
+        let max_h = size.height.saturating_sub(2).max(11);
+        dialog_height = dialog_height.clamp(11, max_h);
+
+        let area = centered_rect_fixed(crate::app::SubmitDialog::DIALOG_WIDTH, dialog_height, size);
+        app.overlay_stack
+            .push((crate::app::OverlayKind::ConfirmPopup, area));
 
         let block = Block::default()
             .title(title)
             .title_style(
                 Style::default()
-                    .fg(THEME.read().unwrap().header_fg)
+                    .fg(theme.header_fg)
                     .add_modifier(Modifier::BOLD),
             )
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(THEME.read().unwrap().border_focused))
-            .border_type(BorderType::Double)
-            .style(Style::default().bg(THEME.read().unwrap().bg));
+            .border_style(Style::default().fg(theme.border_focused))
+            .style(Style::default().bg(theme.bg));
 
-        let area = centered_rect_fixed(60, 9, size);
-        app.overlay_stack
-            .push((crate::app::OverlayKind::ConfirmPopup, area));
+        // Draw the backdrop + border first so the content below renders
+        // on top of it (the block fills the whole area with its bg).
+        clear_area(f, area);
+        f.render_widget(block, area);
 
-        let chunks = Layout::default()
+        let v = Layout::default()
             .direction(Direction::Vertical)
             .margin(1)
             .constraints([
-                Constraint::Min(0),    // Message
-                Constraint::Length(1), // YES/NO buttons
+                Constraint::Length(1),             // pad below title
+                Constraint::Min(0),                // body + options (flexes)
+                Constraint::Length(1),             // separator
+                Constraint::Length(button_height), // button row
             ])
             .split(area);
 
-        let message_p = Paragraph::new(vec![Line::from(""), Line::from(message)])
+        let content = v[1];
+        let sep = v[2];
+        let buttons = v[3];
+
+        let content_chunks = if option_rows > 0 {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(option_rows as u16)])
+                .split(content)
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0)])
+                .split(content)
+        };
+
+        let mut body_lines = if dialog.body.is_empty() {
+            vec![]
+        } else {
+            textwrap(&dialog.body, 56)
+        };
+
+        if !dialog.body.is_empty() {
+            body_lines.insert(0, Line::from(""));
+            if option_rows > 0 {
+                body_lines.push(Line::from(""));
+            }
+        } else if option_rows > 0 {
+            body_lines.push(Line::from(""));
+        }
+        let body_p = Paragraph::new(body_lines)
             .alignment(Alignment::Center)
-            .style(Style::default().fg(THEME.read().unwrap().text_normal))
+            .style(Style::default().fg(theme.text_normal))
             .wrap(ratatui::widgets::Wrap { trim: true });
+        f.render_widget(body_p, content_chunks[0]);
 
-        let footer_p = Paragraph::new(Line::from(vec![
-            Span::styled(
-                "     [ YES ]     ",
-                Style::default()
-                    .fg(if app.confirm_popup_selected_yes {
-                        THEME.read().unwrap().bg
+        if option_rows > 0 {
+            let mut state = ListState::default();
+            state.select(dialog.option_idx());
+            let items: Vec<Line<'static>> = dialog
+                .options
+                .iter()
+                .map(|o| {
+                    let is_radio = o.label.starts_with("Strategy: ");
+                    let display_label = if is_radio {
+                        o.label.trim_start_matches("Strategy: ")
                     } else {
-                        THEME.read().unwrap().border_focused
-                    })
-                    .bg(if app.confirm_popup_selected_yes {
-                        THEME.read().unwrap().border_focused
+                        &o.label
+                    };
+                    let mark = if is_radio {
+                        if o.checked {
+                            "(x) ".to_string()
+                        } else {
+                            "( ) ".to_string()
+                        }
                     } else {
-                        THEME.read().unwrap().bg
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("    "),
-            Span::styled(
-                "     [ NO ]     ",
-                Style::default()
-                    .fg(if !app.confirm_popup_selected_yes {
-                        THEME.read().unwrap().bg
-                    } else {
-                        THEME.read().unwrap().border_focused
-                    })
-                    .bg(if !app.confirm_popup_selected_yes {
-                        THEME.read().unwrap().border_focused
-                    } else {
-                        THEME.read().unwrap().bg
-                    })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]))
-        .alignment(Alignment::Center);
+                        if o.checked {
+                            "[x] ".to_string()
+                        } else {
+                            "[ ] ".to_string()
+                        }
+                    };
+                    Line::from(format!("{mark}{}", display_label))
+                })
+                .collect();
+            let list = List::new(items)
+                .style(Style::default().fg(theme.text_normal))
+                .highlight_style(
+                    Style::default()
+                        .bg(theme.border_focused)
+                        .fg(theme.bg)
+                        .add_modifier(Modifier::BOLD),
+                );
 
-        clear_area(f, area);
-        f.render_widget(block, area);
-        f.render_widget(message_p, chunks[0]);
-        f.render_widget(footer_p, chunks[1]);
+            // Center the options list to match the centered body text
+            let max_option_width = dialog
+                .options
+                .iter()
+                .map(|o| {
+                    let text = o.label.trim_start_matches("Strategy: ");
+                    text.chars().count() + 4 // "[x] "
+                })
+                .max()
+                .unwrap_or(20) as u16;
+            let pad = content_chunks[1].width.saturating_sub(max_option_width) / 2;
+            let list_layout = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(pad),
+                    Constraint::Length(max_option_width),
+                    Constraint::Min(0),
+                ])
+                .split(content_chunks[1]);
+
+            f.render_stateful_widget(list, list_layout[1], &mut state);
+        }
+
+        f.render_widget(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(theme.border)),
+            sep,
+        );
+
+        let halves = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Ratio(1, 2),
+                Constraint::Length(1),
+                Constraint::Ratio(1, 2),
+            ])
+            .split(buttons);
+
+        let submit_selected = dialog.is_on_submit();
+        let cancel_selected = dialog.is_on_cancel();
+
+        // Cancel button (right half)
+        f.render_widget(
+            Paragraph::new(format!("{} Cancel", icons.check_off))
+                .alignment(Alignment::Center)
+                .style(
+                    Style::default()
+                        .fg(if cancel_selected {
+                            theme.bg
+                        } else {
+                            theme.text_normal
+                        })
+                        .bg(if cancel_selected {
+                            theme.border_focused
+                        } else {
+                            theme.bg
+                        })
+                        .add_modifier(if cancel_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            halves[2],
+        );
+
+        // Submit button (left half)
+        f.render_widget(
+            Paragraph::new(format!("{} {}", icons.check_on, dialog.submit_label))
+                .alignment(Alignment::Center)
+                .style(
+                    Style::default()
+                        .fg(if submit_selected {
+                            theme.bg
+                        } else {
+                            if dialog.action.is_destructive() {
+                                theme.red
+                            } else {
+                                theme.green
+                            }
+                        })
+                        .bg(if submit_selected {
+                            if dialog.action.is_destructive() {
+                                theme.red
+                            } else {
+                                theme.green
+                            }
+                        } else {
+                            theme.bg
+                        })
+                        .add_modifier(if submit_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+            halves[0],
+        );
     }
+}
+
+/// Wrap a string into `width`-character lines at word boundaries,
+/// returning one `Line` per wrapped line. Hard-break overlong words
+/// instead of panicking on zero width.
+fn textwrap(text: &str, width: usize) -> Vec<Line<'static>> {
+    crate::utils::format::wrap_text(text, width)
+        .into_iter()
+        .map(Line::from)
+        .collect()
 }

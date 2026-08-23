@@ -1,3 +1,5 @@
+use crate::backend::BackendKind;
+
 pub fn get_current_branch() -> Option<String> {
     let output = std::process::Command::new("git")
         .args(["symbolic-ref", "--short", "HEAD"])
@@ -45,6 +47,55 @@ pub fn parse_project_path(url: &str) -> Option<String> {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     path.contains('/').then(|| path.to_string())
+}
+
+pub fn parse_remote_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let authority = if let Some((_, rest)) = url.split_once("://") {
+        rest.split('/').next()?
+    } else {
+        url.split_once(':')?.0
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.trim_matches(['[', ']']);
+    let host = host.split(':').next().unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+pub fn detect_backend(remote_url: &str, override_kind: Option<BackendKind>) -> BackendKind {
+    if let Some(kind) = override_kind {
+        return kind;
+    }
+
+    let Some(raw_host) = parse_remote_host(remote_url) else {
+        return BackendKind::GitLab;
+    };
+    let host = raw_host.strip_prefix("www.").unwrap_or(&raw_host);
+    if host == "github.com" {
+        return BackendKind::GitHub;
+    }
+
+    let gh_authenticated = auth_status("gh", &raw_host, true);
+    let glab_authenticated = auth_status("glab", &raw_host, false);
+    if gh_authenticated && !glab_authenticated {
+        BackendKind::GitHub
+    } else if glab_authenticated && !gh_authenticated {
+        BackendKind::GitLab
+    } else {
+        BackendKind::GitLab
+    }
+}
+
+fn auth_status(program: &str, host: &str, active: bool) -> bool {
+    let mut command = std::process::Command::new(program);
+    command.args(["auth", "status"]);
+    if active {
+        command.arg("--active");
+    }
+    command.args(["--hostname", host]);
+    command.output().is_ok_and(|output| output.status.success())
 }
 
 pub fn slugify(s: &str) -> String {
@@ -184,7 +235,35 @@ pub fn get_workflow_files(is_github: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_project_path;
+    use super::{detect_backend, parse_project_path, parse_remote_host};
+    use crate::backend::BackendKind;
+
+    #[test]
+    fn parses_remote_hosts() {
+        assert_eq!(
+            parse_remote_host("https://github.example.com/org/repo.git").as_deref(),
+            Some("github.example.com")
+        );
+        assert_eq!(
+            parse_remote_host("git@github.example.com:org/repo.git").as_deref(),
+            Some("github.example.com")
+        );
+        assert_eq!(
+            parse_remote_host("ssh://git@gitlab.example.com:2222/org/repo.git").as_deref(),
+            Some("gitlab.example.com")
+        );
+    }
+
+    #[test]
+    fn backend_override_takes_precedence() {
+        assert_eq!(
+            detect_backend(
+                "git@github.example.com:org/repo.git",
+                Some(BackendKind::GitLab)
+            ),
+            BackendKind::GitLab
+        );
+    }
 
     #[test]
     fn keeps_nested_subgroups_over_https() {
@@ -250,6 +329,30 @@ mod tests {
         assert_eq!(
             parse_project_path("https://gitlab.example.com/group/my.github.git").as_deref(),
             Some("group/my.github")
+        );
+    }
+
+    #[test]
+    fn www_prefix_resolves_to_github() {
+        assert_eq!(
+            detect_backend("https://www.github.com/rcieri/glab-tui", None),
+            BackendKind::GitHub
+        );
+    }
+
+    #[test]
+    fn www_prefix_on_gitlab_host_stays_gitlab() {
+        assert_eq!(
+            detect_backend("https://www.gitlab.com/org/repo.git", None),
+            BackendKind::GitLab
+        );
+    }
+
+    #[test]
+    fn www_prefix_scp_style_resolves_to_github() {
+        assert_eq!(
+            detect_backend("git@www.github.com:org/repo.git", None),
+            BackendKind::GitHub
         );
     }
 

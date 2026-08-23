@@ -1,21 +1,29 @@
 #![allow(dead_code)]
 
 use crate::backend::BackendKind;
-use crate::config::Config;
+use crate::config::{Config, THEME, Theme};
 use crate::domain::workflow_inputs::WorkflowInput;
+use crate::utils::format::expand_tabs;
 use crate::utils::ui::StatefulTable;
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::ListState;
+use std::collections::HashSet;
 use std::sync::LazyLock;
+use syntect::highlighting::Highlighter;
 use syntect::highlighting::Style as SyntectStyle;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
+use syntect::parsing::{ParseState, ScopeStack};
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+/// Single shared fuzzy matcher. Reusing one instance avoids allocating a
+/// `SkimMatcherV2` on every filter keystroke (the search bar filters on each
+/// key press).
+static FUZZY_MATCHER: LazyLock<SkimMatcherV2> = LazyLock::new(SkimMatcherV2::default);
 
 fn file_extension(file_path: &str) -> Option<&str> {
     let file_name = file_path.rsplit(|c| c == '/' || c == '\\').next()?;
@@ -28,6 +36,11 @@ fn file_extension(file_path: &str) -> Option<&str> {
 }
 
 /// Highlight a single line's content using syntect, returning colored spans.
+///
+/// Colors are derived from the active theme's semantic tokens (mapped from each
+/// token's syntect scope name) so highlighting always matches the active theme
+/// rather than a hardcoded syntect palette. Font modifiers (bold/italic) come
+/// from syntect's resolved style.
 pub fn highlight_line_syntax(
     file_path: &str,
     line_content: &str,
@@ -38,10 +51,10 @@ pub fn highlight_line_syntax(
         .find_syntax_by_extension(ext)
         .or_else(|| SYNTAX_SET.find_syntax_by_extension("txt"))?;
 
-    let mut highlighter =
-        syntect::easy::HighlightLines::new(syntax, &THEME_SET.themes["base16-eighties.dark"]);
+    let theme = THEME.read().unwrap();
+    let theme = theme.clone();
 
-    // Remove the leading +/-/space for syntax highlighting, but keep the actual code
+    // Remove the leading +/-/space for syntax highlighting, but keep the actual code.
     let code = if line_content.starts_with('+')
         || line_content.starts_with('-')
         || line_content.starts_with(' ')
@@ -55,25 +68,116 @@ pub fn highlight_line_syntax(
         line_content
     };
 
-    let ranges = highlighter.highlight_line(code, &SYNTAX_SET).ok()?;
-
-    let result: Vec<_> = ranges
-        .into_iter()
-        .map(|(style, text)| (syntect_style_to_ratatui(style), text.to_string()))
-        .collect();
-
-    if result.is_empty() {
-        Some(vec![(
+    if code.is_empty() {
+        return Some(vec![(
             syntect_style_to_ratatui(SyntectStyle::default()),
             code.to_string(),
-        )])
+        )]);
+    }
+
+    let mut parse_state = ParseState::new(syntax);
+    let ops = parse_state.parse_line(code, &SYNTAX_SET).ok()?;
+    if ops.is_empty() {
+        return Some(vec![(
+            Style::default().fg(theme.text_normal),
+            code.to_string(),
+        )]);
+    }
+
+    let syntax_theme = THEME_SET.themes.values().next()?;
+    let highlighter = Highlighter::new(syntax_theme);
+    let mut scope_stack = ScopeStack::new();
+    let mut result: Vec<(Style, String)> = Vec::new();
+    let mut pos = 0usize;
+    for (end, op) in ops {
+        if pos < end {
+            let text = &code[pos..end];
+            let top = scope_stack.as_slice().last().copied();
+            let style = highlighter.style_for_stack(scope_stack.as_slice());
+            let color = top
+                .map(|s| scope_color(&format!("{}", s), &theme))
+                .unwrap_or(theme.text_normal);
+            let mut span_style = Style::default().fg(color);
+            if style
+                .font_style
+                .contains(syntect::highlighting::FontStyle::BOLD)
+            {
+                span_style = span_style.add_modifier(Modifier::BOLD);
+            }
+            if style
+                .font_style
+                .contains(syntect::highlighting::FontStyle::ITALIC)
+            {
+                span_style = span_style.add_modifier(Modifier::ITALIC);
+            }
+            if style
+                .font_style
+                .contains(syntect::highlighting::FontStyle::UNDERLINE)
+            {
+                span_style = span_style.add_modifier(Modifier::UNDERLINED);
+            }
+            result.push((span_style, text.to_string()));
+        }
+        let _ = scope_stack.apply(&op);
+        pos = end;
+    }
+    if pos < code.len() {
+        let text = &code[pos..];
+        let top = scope_stack.as_slice().last().copied();
+        let color = top
+            .map(|s| scope_color(&format!("{}", s), &theme))
+            .unwrap_or(theme.text_normal);
+        result.push((Style::default().fg(color), text.to_string()));
+    }
+
+    Some(result)
+}
+
+/// Map a syntect scope name (e.g. "keyword.control.rust") to a semantic theme
+/// color so syntax highlighting tracks the active theme rather than a hardcoded
+/// palette.
+fn scope_color(name: &str, theme: &Theme) -> Color {
+    if name.contains("comment") {
+        theme.text_muted
+    } else if name.contains("string")
+        || name.contains("regexp")
+        || name.contains("character")
+        || name.contains("quote")
+    {
+        theme.green
+    } else if name.contains("number") || name.contains("numeric") || name.contains("constant") {
+        theme.red
+    } else if name.contains("keyword")
+        || name.contains("storage")
+        || name.contains("control")
+        || name.contains("operator")
+    {
+        theme.purple
+    } else if name.contains("function")
+        || name.contains("method")
+        || name.contains("entity.name")
+        || name.contains("decorator")
+    {
+        theme.yellow
+    } else if name.contains("type")
+        || name.contains("class")
+        || name.contains("struct")
+        || name.contains("enum")
+        || name.contains("trait")
+        || name.contains("interface")
+        || name.contains("support.type")
+    {
+        theme.blue
+    } else if name.contains("variable") || name.contains("property") {
+        theme.text_normal
+    } else if name.contains("tag") || name.contains("markup") {
+        theme.blue
     } else {
-        Some(result)
+        theme.text_normal
     }
 }
 
 fn syntect_style_to_ratatui(style: SyntectStyle) -> ratatui::style::Style {
-    let fg = ratatui::style::Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
     let mut modifier = Modifier::empty();
     if style
         .font_style
@@ -93,9 +197,7 @@ fn syntect_style_to_ratatui(style: SyntectStyle) -> ratatui::style::Style {
     {
         modifier |= Modifier::UNDERLINED;
     }
-    ratatui::style::Style::default()
-        .fg(fg)
-        .add_modifier(modifier)
+    ratatui::style::Style::default().add_modifier(modifier)
 }
 
 pub use crate::config::SaveMenu;
@@ -252,16 +354,22 @@ impl Tab {
                     cols.push("Actor");
                 } else {
                     cols.push("Stages");
+                    cols.push("Source");
+                    cols.push("Actor");
                 }
+                cols.push("Created");
+                cols.push("Duration");
                 cols
             }
             Tab::Jobs => {
                 let mut cols = vec!["ID", "Status", "Name", "Matrix"];
                 if kind.is_github() {
                     cols.push("Runner");
+                    cols.push("Needs");
                 } else {
                     cols.push("Stage");
                 }
+                cols.push("Duration");
                 cols
             }
             Tab::Runners => vec!["ID", "Description", "Status", "Active"],
@@ -271,7 +379,7 @@ impl Tab {
                 "Date",
                 "Author",
                 "Assets",
-                "Description",
+                "Release Notes",
             ],
             Tab::Todos => vec!["State", "Project", "Type", "ID", "Title", "Updated"],
             Tab::Milestones => vec!["ID", "State", "Title", "Progress", "Due Date"],
@@ -301,14 +409,16 @@ impl Tab {
             ],
             Tab::Pipelines => {
                 if kind.is_github() {
-                    vec!["Name", "Status", "Event", "Ref"]
+                    vec!["Name", "Status", "Event", "Ref", "Created", "Duration"]
                 } else {
-                    vec!["ID", "Status", "Stages", "Ref"]
+                    vec![
+                        "ID", "Status", "Stages", "Ref", "Source", "Created", "Duration",
+                    ]
                 }
             }
             Tab::Jobs => {
                 if kind.is_github() {
-                    vec!["Name", "Status", "Ref"]
+                    vec!["Name", "Status", "Runner", "Duration"]
                 } else {
                     vec!["ID", "Stage", "Status", "Name", "Matrix"]
                 }
@@ -328,20 +438,112 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditEntityKind {
+    CreateIssue,
+    EditIssue,
+    BulkEditIssues,
+    CreateMr,
+    EditMr,
+    BulkEditMrs,
+    CreateMilestone,
+    EditMilestone,
+    CreateRelease,
+    EditRelease,
+    CreatePipeline,
+    CreateBranch,
+}
+
+impl EditEntityKind {
+    pub fn is_create(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateIssue
+                | Self::CreateMr
+                | Self::CreateMilestone
+                | Self::CreateRelease
+                | Self::CreatePipeline
+                | Self::CreateBranch
+                | Self::BulkEditIssues
+                | Self::BulkEditMrs
+        )
+    }
+
+    pub fn needs_submit(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateIssue
+                | Self::EditIssue
+                | Self::CreateMr
+                | Self::EditMr
+                | Self::CreateMilestone
+                | Self::EditMilestone
+                | Self::CreateRelease
+                | Self::EditRelease
+                | Self::CreatePipeline
+                | Self::CreateBranch
+        )
+    }
+
+    pub fn entity_name(&self) -> &str {
+        match self {
+            Self::CreateIssue | Self::EditIssue | Self::BulkEditIssues => "issue",
+            Self::CreateMr | Self::EditMr | Self::BulkEditMrs => "mr",
+            Self::CreateMilestone | Self::EditMilestone => "milestone",
+            Self::CreateRelease | Self::EditRelease => "release",
+            Self::CreatePipeline => "pipeline",
+            Self::CreateBranch => "branch",
+        }
+    }
+
+    /// Return the legacy entity_type string for backward compat.
+    pub fn legacy_string(&self) -> String {
+        match self {
+            Self::CreateIssue => "new_issue",
+            Self::EditIssue => "issue",
+            Self::BulkEditIssues => "new_bulk_edit_issues",
+            Self::CreateMr => "new_mr",
+            Self::EditMr => "mr",
+            Self::BulkEditMrs => "new_bulk_edit_mrs",
+            Self::CreateMilestone => "new_milestone",
+            Self::EditMilestone => "milestone",
+            Self::CreateRelease => "new_release",
+            Self::EditRelease => "release",
+            Self::CreatePipeline => "new_pipeline",
+            Self::CreateBranch => "new_branch",
+        }
+        .to_string()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EditMenu {
     pub title: String,
-    pub fields: Vec<(String, String)>, // (Label, Value) — TODO: migrate to Vec<Field>
+    pub fields: Vec<Field>,
     pub selected_idx: usize,
     pub entity_iid: u64,
-    pub entity_type: String, // "issue", "mr"
+    pub entity_kind: EditEntityKind,
     pub state: ListState,
     pub workflow_inputs: Vec<WorkflowInput>,
+    pub cursor_pos: usize,
+    pub editing: bool,
+    pub desc_scroll: u16,
 }
 
 impl EditMenu {
     pub fn is_new(&self) -> bool {
-        self.entity_type.starts_with("new_")
+        self.entity_kind.needs_submit()
+    }
+
+    pub fn get_description_value(&self) -> String {
+        self.fields
+            .iter()
+            .find(|f| {
+                (f.label == "Description" || f.label == "Release Notes")
+                    && f.kind == FieldType::Text
+            })
+            .map(|f| f.value.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -352,6 +554,36 @@ pub enum FieldType {
     Date,
     Toggle,
     Ref,
+    Section,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug)]
+pub enum InspectorContent {
+    Markdown(String),
+    AnsiTrace { trace: String, wrap: bool },
+    PipelineStages(Vec<crate::domain::pipelines::Job>),
+    Custom(Vec<ratatui::text::Line<'static>>),
+    Empty(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub struct EntityDocument {
+    pub title: String,
+    pub fields: Vec<Field>,
+    pub content: InspectorContent,
+}
+
+/// Semantic tone used to give a preview field a colored background, mirroring
+/// the table's tone→color mapping (e.g. Approval/Mergeable columns). `None`
+/// means "render with the default field styling".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldTone {
+    Muted,
+    Red,
+    Yellow,
+    Green,
+    Blue,
 }
 
 #[derive(Clone, Debug)]
@@ -359,6 +591,7 @@ pub struct Field {
     pub label: String,
     pub kind: FieldType,
     pub value: String,
+    pub tone: Option<FieldTone>,
 }
 
 impl Field {
@@ -367,6 +600,7 @@ impl Field {
             label: label.to_string(),
             kind: FieldType::Text,
             value,
+            tone: None,
         }
     }
     pub fn multi_select(label: &str, value: String) -> Self {
@@ -374,6 +608,7 @@ impl Field {
             label: label.to_string(),
             kind: FieldType::MultiSelect,
             value,
+            tone: None,
         }
     }
     pub fn toggle(label: &str, value: String) -> Self {
@@ -381,6 +616,7 @@ impl Field {
             label: label.to_string(),
             kind: FieldType::Toggle,
             value,
+            tone: None,
         }
     }
     pub fn ref_field(label: &str, value: String) -> Self {
@@ -388,6 +624,7 @@ impl Field {
             label: label.to_string(),
             kind: FieldType::Ref,
             value,
+            tone: None,
         }
     }
     pub fn date(label: &str, value: String) -> Self {
@@ -395,7 +632,38 @@ impl Field {
             label: label.to_string(),
             kind: FieldType::Date,
             value,
+            tone: None,
         }
+    }
+    pub fn section(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            kind: FieldType::Section,
+            value: String::new(),
+            tone: None,
+        }
+    }
+    pub fn read_only(label: &str, value: String) -> Self {
+        Self {
+            label: label.to_string(),
+            kind: FieldType::ReadOnly,
+            value,
+            tone: None,
+        }
+    }
+    /// Read-only field carrying a semantic `FieldTone` so the inspector renders
+    /// it with a tone-driven colored background, matching the table's styling
+    /// for the Approval/Mergeable columns.
+    pub fn read_only_toned(label: &str, value: String, tone: FieldTone) -> Self {
+        Self {
+            label: label.to_string(),
+            kind: FieldType::ReadOnly,
+            value,
+            tone: Some(tone),
+        }
+    }
+    pub fn is_editable(&self) -> bool {
+        self.kind != FieldType::Section && self.kind != FieldType::ReadOnly
     }
 }
 
@@ -426,7 +694,7 @@ impl Selector {
                 .collect();
         }
 
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored: Vec<(i64, String, Option<Vec<usize>>)> = self
             .all_items
             .iter()
@@ -580,6 +848,21 @@ impl DiffTreeNode {
     }
 
     pub fn flatten(&self, depth: usize, prefix: &str, out: &mut Vec<FlatDiffTreeNode>) {
+        self.flatten_ex(depth, prefix, &HashSet::new(), false, out);
+    }
+
+    /// Like `flatten`, but review-aware: every node carries `is_reviewed` (for a
+    /// directory: every file below it is reviewed), and when `hide_reviewed` is
+    /// set, reviewed files — plus directories left with nothing to show — are
+    /// dropped from the flattened list.
+    pub fn flatten_ex(
+        &self,
+        depth: usize,
+        prefix: &str,
+        reviewed: &HashSet<String>,
+        hide_reviewed: bool,
+        out: &mut Vec<FlatDiffTreeNode>,
+    ) {
         match self {
             DiffTreeNode::Directory {
                 name,
@@ -591,6 +874,9 @@ impl DiffTreeNode {
                 } else {
                     format!("{}/{}", prefix, name)
                 };
+                if hide_reviewed && !self.has_unreviewed_file(reviewed) {
+                    return;
+                }
                 if name != "root" {
                     out.push(FlatDiffTreeNode {
                         name: name.clone(),
@@ -605,6 +891,7 @@ impl DiffTreeNode {
                         path_id: path_id.clone(),
                         additions: 0,
                         deletions: 0,
+                        is_reviewed: self.is_fully_reviewed(reviewed),
                     });
                 }
                 if name == "root" || *is_expanded {
@@ -621,7 +908,13 @@ impl DiffTreeNode {
                         b_is_dir.cmp(&a_is_dir).then_with(|| a.name().cmp(b.name()))
                     });
                     for child in sorted_children {
-                        child.flatten(if name == "root" { 0 } else { depth + 1 }, &path_id, out);
+                        child.flatten_ex(
+                            if name == "root" { 0 } else { depth + 1 },
+                            &path_id,
+                            reviewed,
+                            hide_reviewed,
+                            out,
+                        );
                     }
                 }
             }
@@ -635,6 +928,10 @@ impl DiffTreeNode {
                 additions,
                 deletions,
             } => {
+                let is_reviewed = reviewed.contains(file_path);
+                if hide_reviewed && is_reviewed {
+                    return;
+                }
                 let path_id = if prefix.is_empty() {
                     name.clone()
                 } else {
@@ -653,7 +950,89 @@ impl DiffTreeNode {
                     path_id,
                     additions: *additions,
                     deletions: *deletions,
+                    is_reviewed,
                 });
+            }
+        }
+    }
+
+    /// Collects the paths of every file at or below this node.
+    pub fn collect_file_paths(&self, out: &mut Vec<String>) {
+        match self {
+            DiffTreeNode::Directory { children, .. } => {
+                for child in children {
+                    child.collect_file_paths(out);
+                }
+            }
+            DiffTreeNode::File { file_path, .. } => out.push(file_path.clone()),
+        }
+    }
+
+    /// True when at least one file at or below this node is not reviewed.
+    /// An empty directory counts as having nothing left to review.
+    fn has_unreviewed_file(&self, reviewed: &HashSet<String>) -> bool {
+        match self {
+            DiffTreeNode::Directory { children, .. } => {
+                children.iter().any(|c| c.has_unreviewed_file(reviewed))
+            }
+            DiffTreeNode::File { file_path, .. } => !reviewed.contains(file_path),
+        }
+    }
+
+    /// True when this node holds at least one file and all of them are reviewed.
+    fn is_fully_reviewed(&self, reviewed: &HashSet<String>) -> bool {
+        match self {
+            DiffTreeNode::Directory { children, .. } => {
+                let mut has_file = false;
+                for child in children {
+                    match child {
+                        DiffTreeNode::File { file_path, .. } => {
+                            has_file = true;
+                            if !reviewed.contains(file_path) {
+                                return false;
+                            }
+                        }
+                        DiffTreeNode::Directory { .. } => {
+                            let mut paths = Vec::new();
+                            child.collect_file_paths(&mut paths);
+                            if !paths.is_empty() {
+                                has_file = true;
+                                if paths.iter().any(|p| !reviewed.contains(p)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                has_file
+            }
+            DiffTreeNode::File { file_path, .. } => reviewed.contains(file_path),
+        }
+    }
+
+    /// Folds directories that just became fully reviewed, and unfolds those that
+    /// stopped being fully reviewed, cascading up through parents. Only
+    /// *transitions* between the two review sets are acted on, so a reviewed
+    /// directory the user reopened by hand stays open until its state changes.
+    fn sync_expansion_to_review(&mut self, before: &HashSet<String>, after: &HashSet<String>) {
+        if !matches!(self, DiffTreeNode::Directory { .. }) {
+            return;
+        }
+        let was_reviewed = self.is_fully_reviewed(before);
+        let is_reviewed = self.is_fully_reviewed(after);
+        if let DiffTreeNode::Directory {
+            children,
+            is_expanded,
+            ..
+        } = self
+        {
+            for child in children.iter_mut() {
+                child.sync_expansion_to_review(before, after);
+            }
+            if is_reviewed && !was_reviewed {
+                *is_expanded = false;
+            } else if was_reviewed && !is_reviewed {
+                *is_expanded = true;
             }
         }
     }
@@ -707,6 +1086,8 @@ pub struct FlatDiffTreeNode {
     pub path_id: String,
     pub additions: u32,
     pub deletions: u32,
+    /// File marked as reviewed; on a directory, every file below it is reviewed.
+    pub is_reviewed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -741,6 +1122,60 @@ pub struct DiffView {
     pub search_cursor: usize,
     pub search_active: bool,
     pub file_tree_visible: bool,
+    /// Cells the line-number column needs, so the separator after it lands in
+    /// the same column on every row. Derived from the widest line number in the
+    /// diff, never below [`MIN_LINE_NUMBER_WIDTH`].
+    pub line_number_width: usize,
+    /// Paths of files the user marked as reviewed (`m`), persisted per MR/PR in
+    /// the project cache.
+    pub reviewed_files: HashSet<String>,
+    /// Filter reviewed files out of the tree (`M`).
+    pub hide_reviewed: bool,
+}
+
+/// Narrowest line-number column, and what any diff under 10 000 lines gets —
+/// the width the gutter always had before it was computed at all.
+pub const MIN_LINE_NUMBER_WIDTH: usize = 4;
+
+/// Cells needed to print the widest line number in `lines` without pushing the
+/// separator that follows it out of column.
+///
+/// `{:>4}` is a *minimum* width, so a five-digit number silently took a fifth
+/// cell and shifted the separator and the whole content of that row one column
+/// right of its neighbours. Any diff touching a large file — a generated
+/// OpenAPI spec, a lockfile — is full of such rows.
+fn line_number_width(lines: &[DiffLine]) -> usize {
+    lines
+        .iter()
+        .flat_map(|line| [line.old_line_num, line.new_line_num])
+        .flatten()
+        .max()
+        .map_or(MIN_LINE_NUMBER_WIDTH, |widest| {
+            MIN_LINE_NUMBER_WIDTH.max(widest.to_string().len())
+        })
+}
+
+/// Columns per tab in the diff view. A literal tab occupies a single cell in
+/// the rendered buffer, so a tab-indented file (Go, Makefiles) would otherwise
+/// display with no indentation at all.
+const DIFF_TAB_WIDTH: usize = 4;
+
+/// Expands the tabs in one diff line, keeping its `+`/`-`/space marker.
+///
+/// The marker is part of the diff, not of the source line, so tab stops are
+/// measured from the character after it. Counting the marker as column 0 would
+/// make a single leading tab three spaces wide instead of four, and shift every
+/// alignment tab on the line with it.
+fn expand_diff_line_tabs(line: &str) -> String {
+    match line.chars().next() {
+        Some(marker @ ('+' | '-' | ' ')) => {
+            let mut out = String::with_capacity(line.len());
+            out.push(marker);
+            out.push_str(&expand_tabs(&line[1..], DIFF_TAB_WIDTH));
+            out
+        }
+        _ => expand_tabs(line, DIFF_TAB_WIDTH),
+    }
 }
 
 fn strip_ansi_escapes(input: &str) -> String {
@@ -769,7 +1204,16 @@ fn strip_ansi_escapes(input: &str) -> String {
 impl DiffView {
     #[allow(clippy::too_many_lines)]
     pub fn new(mr_iid: u64, raw_diff: String) -> Self {
-        let cleaned_diff = strip_ansi_escapes(&raw_diff);
+        // Expand tabs once, here: everything downstream — the stored line
+        // content, the syntect highlighting computed from it, the search's
+        // fuzzy match indices, the side-by-side pairs — is derived from these
+        // strings, so expanding at the single point where they are produced
+        // keeps all of them agreeing on where a character sits.
+        let cleaned_diff = strip_ansi_escapes(&raw_diff)
+            .lines()
+            .map(expand_diff_line_tabs)
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut all_lines = Vec::new();
         let mut current_file = String::new();
         let mut old_line_num = None;
@@ -1049,6 +1493,8 @@ impl DiffView {
         // Copy directory counts to flat dir nodes
         Self::copy_dir_counts_to_flat(&root_node, &mut visible_nodes);
 
+        let number_width = line_number_width(&all_lines);
+
         let mut view = Self {
             mr_iid,
             raw_diff,
@@ -1072,10 +1518,151 @@ impl DiffView {
             search_cursor: 0,
             search_active: false,
             file_tree_visible: true,
+            line_number_width: number_width,
+            reviewed_files: HashSet::new(),
+            hide_reviewed: false,
         };
 
         view.update_active_lines();
         view
+    }
+
+    /// Seeds the reviewed-file marks (restored from the project cache) and the
+    /// hide-reviewed filter, then rebuilds the tree around them.
+    pub fn restore_review_state(&mut self, reviewed: HashSet<String>, hide_reviewed: bool) {
+        // Drop marks for files no longer in the diff so stale paths never leak
+        // back into the cache.
+        let mut known = Vec::new();
+        self.root_node.collect_file_paths(&mut known);
+        let known: HashSet<String> = known.into_iter().collect();
+        self.reviewed_files = reviewed.into_iter().filter(|p| known.contains(p)).collect();
+        self.hide_reviewed = hide_reviewed;
+        // Directories already fully reviewed on a previous pass open folded.
+        self.root_node
+            .sync_expansion_to_review(&HashSet::new(), &self.reviewed_files);
+        self.rebuild_visible_nodes_keep_position();
+    }
+
+    /// Files covered by the current tree selection: the selected file itself, or
+    /// every file below the selected directory.
+    pub fn selected_file_paths(&self) -> Vec<String> {
+        let Some(node) = self.visible_nodes.get(self.selected_visible_idx) else {
+            return Vec::new();
+        };
+        if !node.is_dir {
+            return node.file_path.clone().into_iter().collect();
+        }
+        let rel_path = node.path_id.strip_prefix("root/").unwrap_or(&node.path_id);
+        let prefix1 = format!("{}/", rel_path);
+        let prefix2 = format!("{}\\", rel_path);
+        let mut paths = Vec::new();
+        self.root_node.collect_file_paths(&mut paths);
+        paths.retain(|p| p.starts_with(&prefix1) || p.starts_with(&prefix2));
+        paths
+    }
+
+    /// Marks or unmarks the current selection. A directory flips as a whole:
+    /// fully reviewed → unmark everything, otherwise mark everything.
+    /// Returns the affected file count and the new state.
+    pub fn toggle_reviewed(&mut self) -> Option<(usize, bool)> {
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
+            return None;
+        }
+        let mark = !paths.iter().all(|p| self.reviewed_files.contains(p));
+        let before = self.reviewed_files.clone();
+        for path in &paths {
+            if mark {
+                self.reviewed_files.insert(path.clone());
+            } else {
+                self.reviewed_files.remove(path);
+            }
+        }
+        self.root_node
+            .sync_expansion_to_review(&before, &self.reviewed_files);
+        self.rebuild_visible_nodes_keep_position();
+        Some((paths.len(), mark))
+    }
+
+    /// Toggles the "hide reviewed files" tree filter.
+    pub fn toggle_hide_reviewed(&mut self) -> bool {
+        self.hide_reviewed = !self.hide_reviewed;
+        self.rebuild_visible_nodes_keep_position();
+        self.hide_reviewed
+    }
+
+    /// (reviewed, total) file counts for the whole diff, ignoring the filter.
+    pub fn review_progress(&self) -> (usize, usize) {
+        let mut paths = Vec::new();
+        self.root_node.collect_file_paths(&mut paths);
+        let reviewed = paths
+            .iter()
+            .filter(|p| self.reviewed_files.contains(*p))
+            .count();
+        (reviewed, paths.len())
+    }
+
+    /// Rebuilds the tree after a review-state change. Unlike
+    /// `rebuild_visible_nodes`, a selection that got filtered out falls back to
+    /// the node that took its place instead of jumping back to the top.
+    fn rebuild_visible_nodes_keep_position(&mut self) {
+        let old_path = self
+            .visible_nodes
+            .get(self.selected_visible_idx)
+            .map(|n| n.path_id.clone());
+        let old_idx = self.selected_visible_idx;
+
+        let mut visible = Vec::new();
+        self.root_node.flatten_ex(
+            0,
+            "",
+            &self.reviewed_files,
+            self.hide_reviewed,
+            &mut visible,
+        );
+        Self::copy_dir_counts_to_flat(&self.root_node, &mut visible);
+        self.visible_nodes = visible;
+
+        if self.visible_nodes.is_empty() {
+            self.selected_visible_idx = 0;
+            self.file_tree_scroll_offset = 0;
+            self.cursor_idx = 0;
+            self.scroll_offset = 0;
+            self.update_active_lines();
+            return;
+        }
+
+        if let Some(pos) = old_path
+            .as_deref()
+            .and_then(|p| self.visible_nodes.iter().position(|n| n.path_id == p))
+        {
+            self.selected_visible_idx = pos;
+            self.update_active_lines();
+            return;
+        }
+
+        // The selection is gone: it either folded into a parent that just became
+        // fully reviewed, or the filter hid it. Follow the fold onto that parent
+        // when there is one; otherwise hold the cursor slot so the next pending
+        // file slides under it.
+        let ancestor = old_path.as_deref().and_then(|old| {
+            let mut path = old;
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if let Some(pos) = self
+                    .visible_nodes
+                    .iter()
+                    .position(|n| n.path_id == parent && n.is_dir && !n.is_expanded)
+                {
+                    return Some(pos);
+                }
+                path = parent;
+            }
+            None
+        });
+        self.selected_visible_idx = ancestor.unwrap_or(old_idx.min(self.visible_nodes.len() - 1));
+        self.cursor_idx = 0;
+        self.scroll_offset = 0;
+        self.update_active_lines();
     }
 
     pub fn update_active_lines(&mut self) {
@@ -1252,7 +1839,14 @@ impl DiffView {
             .and_then(|n| n.file_path.clone().or_else(|| Some(n.path_id.clone())));
 
         let mut visible = Vec::new();
-        self.root_node.flatten(0, "", &mut visible);
+        self.root_node.flatten_ex(
+            0,
+            "",
+            &self.reviewed_files,
+            self.hide_reviewed,
+            &mut visible,
+        );
+        Self::copy_dir_counts_to_flat(&self.root_node, &mut visible);
         self.visible_nodes = visible;
 
         if let Some(ref old_path) = old_file_path {
@@ -1320,7 +1914,7 @@ impl DiffView {
             line.fuzzy_indices = None;
         }
 
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored: Vec<(i64, usize)> = self
             .lines
             .iter_mut()
@@ -1780,17 +2374,400 @@ pub enum OverlayKind {
 
 #[derive(Clone, Debug)]
 pub enum ConfirmAction {
-    DeleteMilestone(u64),  // milestone iid
-    DeleteRelease(String), // release tag_name
-    DeleteBranch(String),  // branch name
-    DeleteIssue(u64),      // issue iid
-    DeleteMr(u64),         // mr iid
-    CloseIssue(u64),       // issue iid
-    CloseMr(u64),          // mr iid
-    MergeMr(u64),          // mr iid
-    RevokeMr(u64),         // mr iid
-    RebaseMr(u64),         // mr iid
-    SubmitReview(u64),     // mr iid
+    DeleteMilestone(u64),   // milestone iid
+    DeleteRelease(String),  // release tag_name
+    DeleteBranch(String),   // branch name
+    DeleteIssue(u64),       // issue iid
+    DeleteMr(u64),          // mr iid
+    CloseIssue(u64),        // issue iid
+    CloseMr(u64),           // mr iid
+    CloseMilestone(u64),    // milestone iid
+    ReopenIssue(u64),       // issue iid
+    ReopenMr(u64),          // mr iid
+    ReopenMilestone(u64),   // milestone iid
+    MergeMr(u64),           // mr iid
+    BulkMergeMrs(Vec<u64>), // mr iids (multiple selected)
+    RevokeMr(u64),          // mr iid
+    RebaseMr(u64),          // mr iid
+    SubmitReview(u64),      // mr iid
+}
+
+impl ConfirmAction {
+    pub fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Self::DeleteMilestone(_)
+                | Self::DeleteRelease(_)
+                | Self::DeleteBranch(_)
+                | Self::DeleteIssue(_)
+                | Self::DeleteMr(_)
+                | Self::CloseIssue(_)
+                | Self::CloseMr(_)
+                | Self::CloseMilestone(_)
+                | Self::ReopenIssue(_)
+                | Self::ReopenMr(_)
+                | Self::ReopenMilestone(_)
+                | Self::RevokeMr(_)
+        )
+    }
+}
+
+/// Toggleable option shown inside a [`SubmitDialog`] body.
+///
+/// Used for actions that have additional knobs (merge options such as
+/// "Squash commits" or "Delete source branch"). The user flips these
+/// with `Space` / `Enter` before pressing the Submit button; nothing is
+/// sent to the API until Submit is activated.
+#[derive(Clone, Debug)]
+pub struct SubmitOption {
+    pub label: String,
+    pub checked: bool,
+}
+
+impl SubmitOption {
+    pub fn new(label: impl Into<String>, checked: bool) -> Self {
+        Self {
+            label: label.into(),
+            checked,
+        }
+    }
+}
+
+/// A modal dialog that gates a mutating API call behind an explicit
+/// Submit button click. Replaces the old two-button YES/NO popup
+/// (issue #315).
+///
+/// Layout:
+///
+/// ```text
+/// ┌─ <title> ─────────────────────┐
+/// │                                │
+/// │ <body, wrapped>                │
+/// │                                │
+/// │ [ ] <option label>             │   ← only if options is non-empty
+/// │ [x] <option label>             │
+/// │                                │
+/// ├────────────────────────────────┤
+/// │  [ Submit ]      [ Cancel ]    │
+/// └────────────────────────────────┘
+/// ```
+///
+/// Cursor layout: index `0` is Submit (leftmost button), `1..=options.len()`
+/// are the options (one per toggle), `options.len() + 1` is Cancel
+/// (rightmost button).
+///
+/// Keyboard:
+/// - `Tab` / `Shift-Tab` — move vertically through all rows (options + buttons)
+/// - `j` / `Down` / `k` / `Up` — move vertically through options only
+/// - `h` / `Left` (on a button) — jump to the Submit button
+/// - `l` / `Right` (on a button) — jump to the Cancel button
+/// - `Enter` — activate focused (Cancel closes, option toggles, Submit runs the action)
+/// - `Space` — toggle the focused option (no-op on buttons)
+/// - `Esc` — cancel (equivalent to Cancel)
+#[derive(Clone, Debug)]
+pub struct SubmitDialog {
+    pub action: ConfirmAction,
+    pub title: String,
+    pub body: String,
+    pub options: Vec<SubmitOption>,
+    pub submit_label: String,
+    /// `0` = Submit, `1..=options.len()` = options, `options.len() + 1` = Cancel.
+    pub cursor_idx: usize,
+}
+
+impl SubmitDialog {
+    /// Leftmost position: the Submit button (rendered on the left).
+    pub const SUBMIT_IDX: usize = 0;
+
+    /// Outer width of the dialog (including borders/padding).
+    pub const DIALOG_WIDTH: u16 = 64;
+    /// Inner width available for the wrapped body text. Derived from
+    /// `DIALOG_WIDTH` minus the block's borders and horizontal padding.
+    pub const BODY_INNER_WIDTH: usize = 56;
+
+    /// Index of the Cancel button (rendered on the right, after the options).
+    pub fn cancel_idx(&self) -> usize {
+        self.options.len() + 1
+    }
+
+    pub fn is_on_submit(&self) -> bool {
+        self.cursor_idx == Self::SUBMIT_IDX
+    }
+
+    pub fn is_on_cancel(&self) -> bool {
+        self.cursor_idx == self.cancel_idx()
+    }
+
+    /// `None` when on a button, `Some(i)` when on the `i`-th option.
+    pub fn option_idx(&self) -> Option<usize> {
+        if self.cursor_idx >= 1 && self.cursor_idx <= self.options.len() {
+            Some(self.cursor_idx - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Construct a SubmitDialog that defaults its cursor to Submit (left).
+    /// Used for reversible actions (merge, rebase, submit review).
+    pub fn new(
+        action: ConfirmAction,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        submit_label: impl Into<String>,
+        options: Vec<SubmitOption>,
+    ) -> Self {
+        Self {
+            action,
+            title: title.into(),
+            body: body.into(),
+            options,
+            submit_label: submit_label.into(),
+            cursor_idx: Self::SUBMIT_IDX,
+        }
+    }
+
+    /// Construct a SubmitDialog that defaults its cursor to Cancel (right).
+    /// Used for destructive actions where the safer default is opt-in.
+    pub fn new_safe(
+        action: ConfirmAction,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        submit_label: impl Into<String>,
+        options: Vec<SubmitOption>,
+    ) -> Self {
+        let options_len = options.len();
+        Self {
+            action,
+            title: title.into(),
+            body: body.into(),
+            options,
+            submit_label: submit_label.into(),
+            cursor_idx: options_len + 1,
+        }
+    }
+
+    pub fn move_next(&mut self) {
+        let max = self.cancel_idx();
+        if self.cursor_idx < max {
+            self.cursor_idx += 1;
+        }
+    }
+
+    pub fn move_prev(&mut self) {
+        if self.cursor_idx > Self::SUBMIT_IDX {
+            self.cursor_idx -= 1;
+        }
+    }
+
+    pub fn toggle_focused_option(&mut self) {
+        if let Some(idx) = self.option_idx() {
+            let label = self.options[idx].label.clone();
+            let is_radio = label.starts_with("Strategy: ");
+            if is_radio {
+                // For radio buttons, only check it and uncheck others in the group
+                for opt in &mut self.options {
+                    if opt.label.starts_with("Strategy: ") {
+                        opt.checked = false;
+                    }
+                }
+                self.options[idx].checked = true;
+            } else {
+                self.options[idx].checked = !self.options[idx].checked;
+            }
+        }
+    }
+
+    /// Build the default SubmitDialog for a [`ConfirmAction`], pulling
+    /// any context-aware body text from the live `App` (e.g. the merge
+    /// target branch, the release tag, the issue/MR iid).
+    ///
+    /// Destructive actions default the cursor to Cancel; reversible
+    /// actions (merge, rebase, submit review) default to Submit.
+    pub fn build(action: ConfirmAction, app: &App) -> Self {
+        let kind = app.kind();
+        let mr = kind.term("mr");
+        let mr_short = kind.term("mr_short");
+        let marker = if kind.is_github() { "#" } else { "!" };
+
+        let action_clone = action.clone();
+        let (title, body, submit_label, options, safe) = match &action {
+            ConfirmAction::DeleteMilestone(iid) => (
+                format!("Delete Milestone #{iid}"),
+                format!("Are you sure you want to delete milestone #{iid}?"),
+                "Delete".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::DeleteRelease(tag_name) => (
+                format!("Delete Release {tag_name}"),
+                format!("Are you sure you want to delete release {tag_name}?"),
+                "Delete".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::DeleteBranch(branch_name) => (
+                format!("Delete Branch '{branch_name}'"),
+                format!("Are you sure you want to delete branch \'{branch_name}\'?"),
+                "Delete".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::CloseIssue(iid) => (
+                format!("Close Issue #{iid}"),
+                format!("Are you sure you want to close issue #{iid}?"),
+                "Close".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::DeleteIssue(iid) => (
+                format!("Delete Issue #{iid}"),
+                format!("Are you sure you want to delete issue #{iid}? This action is permanent."),
+                "Delete".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::CloseMr(iid) => (
+                format!("Close {mr} #{iid}"),
+                format!("Are you sure you want to close {mr_short} #{iid}?"),
+                "Close".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::CloseMilestone(iid) => (
+                format!("Close Milestone #{iid}"),
+                format!("Are you sure you want to close milestone #{iid}?"),
+                "Close".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::ReopenIssue(iid) => (
+                format!("Reopen Issue #{iid}"),
+                format!("Are you sure you want to reopen issue #{iid}?"),
+                "Reopen".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::ReopenMr(iid) => (
+                format!("Reopen {mr} #{iid}"),
+                format!("Are you sure you want to reopen {mr_short} #{iid}?"),
+                "Reopen".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::ReopenMilestone(iid) => (
+                format!("Reopen Milestone #{iid}"),
+                format!("Are you sure you want to reopen milestone #{iid}?"),
+                "Reopen".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::DeleteMr(iid) => (
+                format!("Delete {mr} #{iid}"),
+                format!(
+                    "Are you sure you want to delete {mr_short} #{iid}? This action is permanent."
+                ),
+                "Delete".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::MergeMr(iid) => {
+                let (source, target) = app
+                    .mrs
+                    .items
+                    .iter()
+                    .find(|m| m.iid == *iid)
+                    .map(|m| (m.source_branch.clone(), m.target_branch.clone()))
+                    .unwrap_or_default();
+                let body = if source.is_empty() && target.is_empty() {
+                    String::new()
+                } else {
+                    format!("Merging: {source} \u{2192} {target}")
+                };
+                let mut options = vec![
+                    SubmitOption::new("Strategy: Merge commit", false),
+                    SubmitOption::new("Strategy: Squash", true),
+                    SubmitOption::new("Strategy: Rebase", false),
+                    SubmitOption::new("Delete source branch", true),
+                ];
+                if !kind.is_github() {
+                    options.push(SubmitOption::new("Auto-merge", false));
+                }
+                (
+                    format!("Merge {mr} #{iid}"),
+                    body,
+                    "Merge".to_string(),
+                    options,
+                    false,
+                )
+            }
+            ConfirmAction::BulkMergeMrs(iids) => {
+                let mut options = vec![
+                    SubmitOption::new("Strategy: Merge commit", false),
+                    SubmitOption::new("Strategy: Squash", true),
+                    SubmitOption::new("Strategy: Rebase", false),
+                    SubmitOption::new("Delete source branch", true),
+                ];
+                if !kind.is_github() {
+                    options.push(SubmitOption::new("Auto-merge", false));
+                }
+                (
+                    format!("Merge {} {}s", iids.len(), mr),
+                    format!("Merging {} {}s", iids.len(), mr_short),
+                    "Merge".to_string(),
+                    options,
+                    false,
+                )
+            }
+            ConfirmAction::RevokeMr(iid) => (
+                "Revoke Approval".to_string(),
+                format!("Are you sure you want to revoke your approval on {mr_short} #{iid}?"),
+                "Revoke".to_string(),
+                vec![],
+                true,
+            ),
+            ConfirmAction::RebaseMr(iid) => {
+                let target = app
+                    .mrs
+                    .items
+                    .iter()
+                    .find(|m| m.iid == *iid)
+                    .map(|m| m.target_branch.clone())
+                    .unwrap_or_else(|| "target".to_string());
+                (
+                    format!("Rebase {mr_short} {marker}{iid}"),
+                    format!(
+                        "Rebase {marker}{iid} onto {target}?\n\nThis rewrites the commit history."
+                    ),
+                    "Rebase".to_string(),
+                    vec![],
+                    false,
+                )
+            }
+            ConfirmAction::SubmitReview(iid) => (
+                "Submit Review".to_string(),
+                format!(
+                    "You have pending draft comments on {mr_short} #{iid}.\nSubmit your review now?"
+                ),
+                "Submit".to_string(),
+                vec![],
+                false,
+            ),
+        };
+
+        let cursor_idx = if safe {
+            options.len() + 1
+        } else {
+            Self::SUBMIT_IDX
+        };
+        Self {
+            action: action_clone,
+            title,
+            body,
+            options,
+            submit_label,
+            cursor_idx,
+        }
+    }
 }
 
 pub struct App {
@@ -1830,20 +2807,31 @@ pub struct App {
     pub selected_jobs: std::collections::HashSet<u64>,
     pub selected_issues: std::collections::HashSet<u64>,
     pub selected_mrs: std::collections::HashSet<u64>,
+    /// When true, moving the cursor through Issues/MRs marks each visited
+    /// item into the selection set (yazi-style "select mode"). `Space` still
+    /// toggles the current item individually regardless of this flag.
+    pub select_mode: bool,
     pub details_zoomed: bool,
+    /// Captured when the edit menu opens so Esc can restore the previous
+    /// zoom state (e.g. back to the zoomed PREVIEW if the user entered
+    /// edit via double-Enter, back to NORMAL if they entered via `e`).
+    pub prev_details_zoomed: bool,
     pub detail_visible: bool,
     pub job_trace_needs_scroll_to_bottom: bool,
     pub job_trace_loading: bool,
     pub job_trace_wrap: bool,
-    pub collapse_matrix_jobs: bool,
+    pub job_trace_search_query: String,
+    pub job_trace_searching: bool,
+    pub job_trace_follow: bool,
+    pub job_trace_last_refresh: std::time::Instant,
+
     pub show_help: bool,
     pub help_search_query: String,
     pub diff_view: Option<DiffView>,
     pub current_comments: Vec<crate::domain::mr::DiscussionNote>,
     pub last_fetched_mr_iid: Option<u64>,
 
-    pub confirm_popup: Option<ConfirmAction>,
-    pub confirm_popup_selected_yes: bool,
+    pub submit_dialog: Option<SubmitDialog>,
     pub diff_loading: bool,
     pub todos: StatefulTable<crate::domain::notifications::Notification>,
     pub status_message: Option<String>,
@@ -1853,6 +2841,8 @@ pub struct App {
     pub focus_column_checklist: bool,
     pub column_checklist_idx: usize,
     pub in_review_mode: bool,
+    /// Session-wide "hide reviewed files" preference for the diff file tree.
+    pub hide_reviewed_files: bool,
     pub draft_comments: Vec<DraftComment>,
     pub save_menu_open: bool,
     pub save_menu_selection: Option<SaveMenu>,
@@ -1927,19 +2917,24 @@ impl Default for App {
             selected_jobs: std::collections::HashSet::new(),
             selected_issues: std::collections::HashSet::new(),
             selected_mrs: std::collections::HashSet::new(),
+            select_mode: false,
             details_zoomed: false,
+            prev_details_zoomed: false,
             detail_visible: false,
             job_trace_needs_scroll_to_bottom: false,
             job_trace_loading: false,
             job_trace_wrap: false,
-            collapse_matrix_jobs: false,
+            job_trace_search_query: String::new(),
+            job_trace_searching: false,
+            job_trace_follow: false,
+            job_trace_last_refresh: std::time::Instant::now(),
+
             show_help: false,
             help_search_query: String::new(),
             diff_view: None,
             current_comments: Vec::new(),
             last_fetched_mr_iid: None,
-            confirm_popup: None,
-            confirm_popup_selected_yes: false,
+            submit_dialog: None,
             diff_loading: false,
             todos: StatefulTable::with_items(vec![]),
             status_message: None,
@@ -1960,6 +2955,7 @@ impl Default for App {
             focus_column_checklist: false,
             column_checklist_idx: 0,
             in_review_mode: false,
+            hide_reviewed_files: false,
             draft_comments: Vec::new(),
             save_menu_open: false,
             save_menu_selection: None,
@@ -1993,6 +2989,48 @@ impl Default for App {
 }
 
 impl App {
+    /// Open an edit/create menu, capturing the current zoom state so Esc
+    /// can restore it. Use this helper instead of assigning to
+    /// `edit_menu` directly so the prev-details-zoomed bookkeeping is
+    /// consistent across all entry points (double-Enter, `e`, etc.).
+    pub fn open_edit_menu(&mut self, menu: EditMenu) {
+        self.prev_details_zoomed = self.details_zoomed;
+        self.edit_menu = Some(menu);
+    }
+
+    /// Single entry point for surfacing a runtime error. Sets the transient
+    /// error toast (`error_message`) and marks the failed terminal command so
+    /// both UI surfaces stay in sync.
+    ///
+    /// The failed command is matched with the same two-tier preference the
+    /// `CommandCompleted` handler used before this helper: a still-running
+    /// command whose description names the underlying CLI (`glab`/`gh`) or a
+    /// bulk/submit operation takes precedence, falling back to the most
+    /// recent running command.
+    pub fn show_error(&mut self, msg: String) {
+        self.error_message_at = Some(std::time::Instant::now());
+        let failed_status = format!("Failed: {}", msg);
+        self.error_message = Some(msg);
+        let pos = self
+            .terminal_commands
+            .iter()
+            .rposition(|cmd| {
+                (cmd.command.contains("glab")
+                    || cmd.command.contains("gh")
+                    || cmd.command.contains("submit")
+                    || cmd.command.contains("bulk"))
+                    && cmd.status == "Running"
+            })
+            .or_else(|| {
+                self.terminal_commands
+                    .iter()
+                    .rposition(|cmd| cmd.status == "Running")
+            });
+        if let Some(pos) = pos {
+            self.terminal_commands[pos].status = failed_status;
+        }
+    }
+
     pub fn kind(&self) -> BackendKind {
         self.gitlab_client
             .as_ref()
@@ -2165,6 +3203,27 @@ impl App {
             .count()
     }
 
+    /// Files marked as reviewed for an MR/PR, restored from the project cache.
+    pub fn reviewed_files_for_mr(&self, mr_iid: u64) -> HashSet<String> {
+        self.project_cache
+            .reviewed_files
+            .get(&mr_iid)
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Writes the reviewed-file marks of an MR/PR back into the project cache.
+    /// The caller persists the cache to disk.
+    pub fn store_reviewed_files_for_mr(&mut self, mr_iid: u64, reviewed: &HashSet<String>) {
+        if reviewed.is_empty() {
+            self.project_cache.reviewed_files.remove(&mr_iid);
+            return;
+        }
+        let mut paths: Vec<String> = reviewed.iter().cloned().collect();
+        paths.sort();
+        self.project_cache.reviewed_files.insert(mr_iid, paths);
+    }
+
     pub fn unresolved_threads_count_for_path(&self, path: &str) -> usize {
         use std::collections::HashMap;
         let mut thread_resolved: HashMap<String, bool> = HashMap::new();
@@ -2218,6 +3277,7 @@ impl App {
         self.selected_jobs.clear();
         self.selected_issues.clear();
         self.selected_mrs.clear();
+        self.select_mode = false;
         self.details_zoomed = false;
         self.detail_visible = false;
         self.update_filter_selection();
@@ -2239,6 +3299,7 @@ impl App {
         self.selected_jobs.clear();
         self.selected_issues.clear();
         self.selected_mrs.clear();
+        self.select_mode = false;
         self.details_zoomed = false;
         self.detail_visible = false;
         self.update_filter_selection();
@@ -2252,13 +3313,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -2402,7 +3464,7 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored_items = Vec::new();
 
         for item in items {
@@ -2661,7 +3723,7 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored_items: Vec<(i64, &crate::domain::pipelines::Pipeline)> = Vec::new();
 
         for item in items {
@@ -2684,6 +3746,13 @@ impl App {
             }
             if enabled_cols.contains("Ref") {
                 check_match(item.ref_branch());
+                // The cell shows `format_ref` ("MR !2208"), not the raw
+                // `refs/merge-requests/2208/head`. Matching only the raw ref
+                // makes a visible row unfindable by what is on screen.
+                let display_ref = crate::utils::format::format_ref(item.ref_branch());
+                if display_ref != item.ref_branch() {
+                    check_match(&display_ref);
+                }
             }
             if enabled_cols.contains("Stages") {
                 if let Some(jobs) = pipeline_jobs.get(&item.id()) {
@@ -2705,6 +3774,21 @@ impl App {
             }
             if enabled_cols.contains("Actor") {
                 check_match(item.actor_login());
+            }
+            if enabled_cols.contains("Created") {
+                if let Some(created) = item.created_at() {
+                    check_match(&crate::utils::format::time_ago(created));
+                }
+            }
+            if enabled_cols.contains("Source") {
+                if let Some(source) = item.source() {
+                    check_match(source);
+                }
+            }
+            if enabled_cols.contains("Duration") {
+                if let Some(duration) = item.duration_seconds() {
+                    check_match(&format!("{}m {}s", duration / 60, duration % 60));
+                }
             }
 
             if let Some(score) = best_score {
@@ -2735,6 +3819,17 @@ impl App {
                     "ID" => a.id().to_string(),
                     "Name" => a.name().to_string(),
                     "Event" => a.event().to_string(),
+                    "SHA" => a.head_sha().to_string(),
+                    "Actor" => a.actor_login().to_string(),
+                    "Created" => a
+                        .created_at()
+                        .map(|c| crate::utils::format::time_ago(c))
+                        .unwrap_or_default(),
+                    "Source" => a.source().unwrap_or_default().to_string(),
+                    "Duration" => a
+                        .duration_seconds()
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
                     _ => String::new(),
                 };
                 let val_b = match col.as_str() {
@@ -2743,6 +3838,17 @@ impl App {
                     "ID" => b.id().to_string(),
                     "Name" => b.name().to_string(),
                     "Event" => b.event().to_string(),
+                    "SHA" => b.head_sha().to_string(),
+                    "Actor" => b.actor_login().to_string(),
+                    "Created" => b
+                        .created_at()
+                        .map(|c| crate::utils::format::time_ago(c))
+                        .unwrap_or_default(),
+                    "Source" => b.source().unwrap_or_default().to_string(),
+                    "Duration" => b
+                        .duration_seconds()
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
                     _ => String::new(),
                 };
                 let cmp = match (val_a.parse::<u64>(), val_b.parse::<u64>()) {
@@ -2771,12 +3877,7 @@ impl App {
             &mut list,
             &self.column_filters,
             Tab::Pipelines,
-            |item, col| match col {
-                "ID" => vec![item.id().to_string()],
-                "Status" => vec![Self::pipeline_status_display(item.status()).to_string()],
-                "Ref" => vec![item.ref_branch().to_string()],
-                _ => vec![],
-            },
+            Self::pipeline_filter_values,
         );
         list
     }
@@ -2789,7 +3890,7 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored_items: Vec<(i64, &crate::domain::pipelines::Job)> = Vec::new();
 
         for item in items {
@@ -2820,6 +3921,21 @@ impl App {
                     check_match(matrix);
                 }
             }
+            if enabled_cols.contains("Runner") {
+                if let Some(runner) = item.runner() {
+                    check_match(runner);
+                }
+            }
+            if enabled_cols.contains("Needs") {
+                for need in item.needs() {
+                    check_match(need);
+                }
+            }
+            if enabled_cols.contains("Duration") {
+                if let Some(dur) = item.duration_seconds() {
+                    check_match(&format!("{}m {}s", dur / 60, dur % 60));
+                }
+            }
 
             if let Some(score) = best_score {
                 scored_items.push((score, item));
@@ -2847,6 +3963,11 @@ impl App {
                     "Stage" => a.stage().to_string(),
                     "Name" => a.name().to_string(),
                     "ID" => a.id().to_string(),
+                    "Runner" => a.runner().unwrap_or("-").to_string(),
+                    "Duration" => a
+                        .duration_seconds()
+                        .map(|d| format!("{}m", d / 60))
+                        .unwrap_or_default(),
                     _ => String::new(),
                 };
                 let val_b = match col.as_str() {
@@ -2854,6 +3975,11 @@ impl App {
                     "Stage" => b.stage().to_string(),
                     "Name" => b.name().to_string(),
                     "ID" => b.id().to_string(),
+                    "Runner" => b.runner().unwrap_or("-").to_string(),
+                    "Duration" => b
+                        .duration_seconds()
+                        .map(|d| format!("{}m", d / 60))
+                        .unwrap_or_default(),
                     _ => String::new(),
                 };
                 let cmp = match (val_a.parse::<u64>(), val_b.parse::<u64>()) {
@@ -2890,18 +4016,7 @@ impl App {
             },
         );
 
-        if self.collapse_matrix_jobs {
-            let mut collapsed: Vec<&crate::domain::pipelines::Job> = Vec::new();
-            let mut seen_names = std::collections::HashSet::new();
-            for job in list {
-                if seen_names.insert(job.name().to_string()) {
-                    collapsed.push(job);
-                }
-            }
-            collapsed
-        } else {
-            list
-        }
+        list
     }
 
     pub fn filter_runners_list<'a>(
@@ -2912,13 +4027,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -2973,13 +4089,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -3085,7 +4202,7 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let matcher = SkimMatcherV2::default();
+        let matcher = &*FUZZY_MATCHER;
         let mut scored: Vec<(i64, &'a crate::domain::notifications::Notification)> = items
             .iter()
             .filter_map(|item| {
@@ -3207,13 +4324,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -3328,7 +4446,7 @@ impl App {
             &self.column_filters,
             Tab::Milestones,
             |item, col| match col {
-                "ID" => vec![item.id.to_string()],
+                "ID" => vec![item.iid.to_string()],
                 "Title" => vec![item.title.clone()],
                 "State" => vec![item.state.clone()],
                 _ => vec![],
@@ -3345,13 +4463,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -3396,13 +4515,14 @@ impl App {
         if query.trim().is_empty() {
             return items.iter().collect();
         }
-        let q = query.trim().to_lowercase();
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
         items
             .iter()
             .filter(|item| {
                 let mut matches = false;
                 let mut check_match = |text: &str| {
-                    if text.to_lowercase().contains(&q) {
+                    if matcher.fuzzy_match(text, q).is_some() {
                         matches = true;
                     }
                 };
@@ -3465,6 +4585,53 @@ impl App {
             "manual" => "MANUAL",
             "created" | "waiting_for_resource" | "preparing" => "PENDING",
             other => other,
+        }
+    }
+
+    /// Filter values for one Pipelines column.
+    ///
+    /// Single source of truth for the column-filter picker, `filtered_pipelines`,
+    /// and the table renderer. These three used to carry their own copies of this
+    /// mapping and had drifted apart (raw `status` vs the `SUCCESS` display text,
+    /// raw `created_at` vs `time_ago`, no `Source`/`Duration` in the renderer), so
+    /// the rows drawn on screen were not the rows the rest of the app indexed into.
+    ///
+    /// The first value is the one the picker offers — always the text the cell
+    /// shows. Later values are compatibility aliases (raw `Ref` for filters saved
+    /// before the cell switched to `format_ref`).
+    pub fn pipeline_filter_values(
+        item: &crate::domain::pipelines::Pipeline,
+        col: &str,
+    ) -> Vec<String> {
+        match col {
+            "ID" => vec![item.id().to_string()],
+            "Status" => vec![Self::pipeline_status_display(item.status()).to_string()],
+            "Ref" => {
+                let raw = item.ref_branch().to_string();
+                let display = crate::utils::format::format_ref(&raw);
+                if display == raw {
+                    vec![raw]
+                } else {
+                    vec![display, raw]
+                }
+            }
+            "Name" => vec![item.name().to_string()],
+            "Event" => vec![item.event().to_string()],
+            "SHA" => vec![item.head_sha().to_string()],
+            "Actor" => vec![item.actor_login().to_string()],
+            "Created" => item
+                .created_at()
+                .map(|c| vec![crate::utils::format::time_ago(c)])
+                .unwrap_or_default(),
+            "Source" => item
+                .source()
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            "Duration" => item
+                .duration_seconds()
+                .map(|d| vec![format!("{}m {}s", d / 60, d % 60)])
+                .unwrap_or_default(),
+            _ => vec![],
         }
     }
 
@@ -3606,17 +4773,11 @@ impl App {
             }
             Tab::Pipelines => {
                 for item in &self.pipelines.items {
-                    match col {
-                        "ID" => {
-                            values.insert(item.id().to_string());
-                        }
-                        "Status" => {
-                            values.insert(Self::pipeline_status_display(item.status()).to_string());
-                        }
-                        "Ref" => {
-                            values.insert(item.ref_branch().to_string());
-                        }
-                        _ => {}
+                    // Offer the displayed value only — the trailing entries of
+                    // `pipeline_filter_values` are back-compat aliases, not
+                    // separate choices.
+                    if let Some(v) = Self::pipeline_filter_values(item, col).into_iter().next() {
+                        values.insert(v);
                     }
                 }
             }
@@ -3635,8 +4796,21 @@ impl App {
                         "Name" => {
                             values.insert(item.name().to_string());
                         }
+                        "Runner" => {
+                            if let Some(r) = item.runner() {
+                                values.insert(r.to_string());
+                            }
+                        }
+                        "Needs" => {
+                            values.extend(item.needs().iter().cloned());
+                        }
+                        "Duration" => {
+                            if let Some(d) = item.duration_seconds() {
+                                values.insert(format!("{}m {}s", d / 60, d % 60));
+                            }
+                        }
                         _ => {}
-                    }
+                    };
                 }
             }
             Tab::Runners => {
@@ -3785,7 +4959,7 @@ impl App {
                         "Author" => i.author.username.clone(),
                         "Labels" => {
                             if i.labels.is_empty() {
-                                "None".to_string()
+                                "--".to_string()
                             } else {
                                 i.labels[0].clone()
                             }
@@ -3794,7 +4968,7 @@ impl App {
                             .milestone
                             .as_ref()
                             .map(|m| m.title.clone())
-                            .unwrap_or_else(|| "None".to_string()),
+                            .unwrap_or_else(|| "--".to_string()),
                         "Assignees" => {
                             if i.assignees.is_empty() {
                                 "Unassigned".to_string()
@@ -3827,7 +5001,7 @@ impl App {
                         "Author" => m.author.username.clone(),
                         "Labels" => {
                             if m.labels.is_empty() {
-                                "None".to_string()
+                                "--".to_string()
                             } else {
                                 m.labels[0].clone()
                             }
@@ -3836,7 +5010,7 @@ impl App {
                             .milestone
                             .as_ref()
                             .map(|m| m.title.clone())
-                            .unwrap_or_else(|| "None".to_string()),
+                            .unwrap_or_else(|| "--".to_string()),
                         "Assignees" => {
                             if m.assignees.is_empty() {
                                 "Unassigned".to_string()
@@ -3850,7 +5024,7 @@ impl App {
                         }
                         "Reviewers" => {
                             if m.reviewers.is_empty() {
-                                "None".to_string()
+                                "--".to_string()
                             } else {
                                 m.reviewers
                                     .iter()
@@ -3907,9 +5081,14 @@ impl App {
                         "Status" => p.status().to_string(),
                         "Ref" => p.ref_branch().to_string(),
                         "ID" => format!("#{}", p.id()),
-                        "Name" => format!("#{}", p.id()),
-                        "Event" => "Unknown".to_string(),
-                        "SHA" => "Unknown".to_string(),
+                        "Name" => p.name().to_string(),
+                        "Event" => p.event().to_string(),
+                        "SHA" => p.head_sha().to_string(),
+                        "Actor" => p.actor_login().to_string(),
+                        "Created" => p
+                            .created_at()
+                            .map(|c| crate::utils::format::time_ago(c))
+                            .unwrap_or_default(),
                         _ => "Unknown".to_string(),
                     };
                     map.entry(key).or_default().push(idx);
@@ -3926,6 +5105,11 @@ impl App {
                         "Stage" => j.stage().to_string(),
                         "Name" => j.name().to_string(),
                         "ID" => format!("#{}", j.id()),
+                        "Runner" => j.runner().unwrap_or("-").to_string(),
+                        "Duration" => j
+                            .duration_seconds()
+                            .map(|d| format!("{}m", d / 60))
+                            .unwrap_or_default(),
                         _ => "Unknown".to_string(),
                     };
                     map.entry(key).or_default().push(idx);
@@ -3964,8 +5148,8 @@ impl App {
                 for (idx, m) in items.iter().enumerate() {
                     let key = match col.as_str() {
                         "State" => m.state.clone(),
-                        "Start Date" => m.start_date.clone().unwrap_or_else(|| "None".to_string()),
-                        "Due Date" => m.due_date.clone().unwrap_or_else(|| "None".to_string()),
+                        "Start Date" => m.start_date.clone().unwrap_or_else(|| "--".to_string()),
+                        "Due Date" => m.due_date.clone().unwrap_or_else(|| "--".to_string()),
                         "Title" => m.title.clone(),
                         "ID" => format!("#{}", m.iid),
                         _ => "Unknown".to_string(),
@@ -4335,6 +5519,96 @@ mod tests {
         // Move month backward by 2
         dp.move_month(-2);
         assert_eq!(dp.value_string(), "2026-05-29");
+    }
+
+    #[test]
+    fn test_submit_dialog_cursor_and_toggle() {
+        let mut dialog = SubmitDialog::new(
+            ConfirmAction::MergeMr(42),
+            "Merge MR #42",
+            "Merge with the selected options.",
+            "Merge",
+            vec![
+                SubmitOption::new("Squash", true),
+                SubmitOption::new("Delete source branch", true),
+            ],
+        );
+
+        // Default cursor sits on Submit (leftmost).
+        assert!(dialog.is_on_submit());
+        assert_eq!(dialog.cancel_idx(), 3);
+        assert_eq!(dialog.cursor_idx, 0);
+
+        // Move right/down: Submit -> Squash -> Delete source branch -> Cancel.
+        dialog.move_next();
+        assert_eq!(dialog.option_idx(), Some(0));
+        dialog.move_next();
+        assert_eq!(dialog.option_idx(), Some(1));
+        dialog.move_next();
+        assert!(dialog.is_on_cancel());
+        dialog.move_next();
+        assert!(dialog.is_on_cancel(), "Cancel must clamp at the right");
+
+        // Move left/up: Cancel -> Delete source branch -> Squash -> Submit.
+        dialog.move_prev();
+        assert_eq!(dialog.option_idx(), Some(1));
+        dialog.move_prev();
+        assert_eq!(dialog.option_idx(), Some(0));
+        dialog.move_prev();
+        assert!(dialog.is_on_submit());
+        dialog.move_prev();
+        assert!(dialog.is_on_submit(), "Submit must clamp at the left");
+
+        // Toggle flips state and stays in place.
+        dialog.cursor_idx = 1;
+        assert!(dialog.options[0].checked);
+        dialog.toggle_focused_option();
+        assert!(!dialog.options[0].checked);
+        dialog.toggle_focused_option();
+        assert!(dialog.options[0].checked);
+
+        // Toggling on a button row is a no-op.
+        dialog.cursor_idx = 0;
+        let before = dialog.options[0].checked;
+        dialog.toggle_focused_option();
+        assert_eq!(dialog.options[0].checked, before);
+    }
+
+    #[test]
+    fn test_submit_dialog_build_safe_vs_submit_focus() {
+        let app = App::default();
+        // Destructive action defaults to Cancel.
+        let close = SubmitDialog::build(ConfirmAction::CloseIssue(7), &app);
+        assert!(close.is_on_cancel());
+        assert_eq!(close.options.len(), 0);
+        assert_eq!(close.submit_label, "Close");
+
+        // Reversible action defaults to Submit.
+        let merge = SubmitDialog::build(ConfirmAction::MergeMr(99), &app);
+        assert!(merge.is_on_submit());
+        assert_eq!(merge.options.len(), 5);
+        assert!(merge.options.iter().any(|o| o.label == "Strategy: Squash"));
+        assert!(
+            merge
+                .options
+                .iter()
+                .any(|o| o.label == "Delete source branch")
+        );
+
+        let rebase = SubmitDialog::build(ConfirmAction::RebaseMr(12), &app);
+        assert!(rebase.is_on_submit());
+        assert_eq!(rebase.submit_label, "Rebase");
+    }
+
+    #[test]
+    fn test_highlight_line_syntax_returns_theme_colors() {
+        // A Rust keyword line should produce spans carrying a non-default fg
+        // color derived from the active theme (not a hardcoded palette).
+        let spans = highlight_line_syntax("main.rs", "let x = 1;", None);
+        let spans = spans.expect("highlighting should succeed");
+        assert!(!spans.is_empty());
+        // At least one token (e.g. the `let` keyword) should carry an fg color.
+        assert!(spans.iter().any(|(style, _)| style.fg.is_some()));
     }
 
     #[test]
@@ -5137,6 +6411,142 @@ new mode 100755
         assert_eq!(new_mode.unwrap().line_type, DiffLineType::Meta);
     }
 
+    /// A one-hunk diff starting at `start_line`, so the line numbers it
+    /// produces have a chosen number of digits.
+    fn diff_starting_at(start_line: u32) -> String {
+        format!(
+            "diff --git a/spec.yml b/spec.yml\n--- a/spec.yml\n+++ b/spec.yml\n@@ -{s},3 +{s},4 @@\n context\n+added\n-removed\n",
+            s = start_line
+        )
+    }
+
+    #[test]
+    fn test_line_number_width_floors_at_the_narrow_gutter() {
+        // Anything that fits the old fixed field keeps the old look.
+        let view = DiffView::new(42, diff_starting_at(1));
+        assert_eq!(view.line_number_width, MIN_LINE_NUMBER_WIDTH);
+        let view = DiffView::new(42, diff_starting_at(9997));
+        assert_eq!(view.line_number_width, MIN_LINE_NUMBER_WIDTH);
+    }
+
+    #[test]
+    fn test_line_number_width_grows_for_a_wider_number() {
+        // The bug: `{:>4}` is a minimum, so a five-digit number took a fifth
+        // cell and shifted that row's separator and content one column right.
+        let view = DiffView::new(42, diff_starting_at(10_848));
+        assert_eq!(view.line_number_width, 5);
+
+        let view = DiffView::new(42, diff_starting_at(100_000));
+        assert_eq!(view.line_number_width, 6);
+    }
+
+    #[test]
+    fn test_line_number_width_is_taken_from_the_widest_line_in_the_diff() {
+        // A diff whose first hunk is narrow and whose last is not must use the
+        // wider gutter throughout, or the two hunks disagree on the column.
+        let diff = format!("{}{}", diff_starting_at(12), {
+            let mut second = diff_starting_at(15_610);
+            second.push('\n');
+            second
+        });
+        let view = DiffView::new(42, diff);
+        assert_eq!(view.line_number_width, 5);
+    }
+
+    #[test]
+    fn test_line_number_width_handles_a_diff_with_no_numbers() {
+        // Meta-only output (a rename with no hunks) has no line numbers at all.
+        let view = DiffView::new(
+            42,
+            "diff --git a/a.txt b/b.txt\nsimilarity index 100%\nrename from a.txt\nrename to b.txt\n"
+                .to_string(),
+        );
+        assert_eq!(view.line_number_width, MIN_LINE_NUMBER_WIDTH);
+    }
+
+    /// A diff of a tab-indented file, as `gofmt` would produce it.
+    fn tab_indented_diff() -> String {
+        [
+            "diff --git a/handler.go b/handler.go",
+            "index 1111111..2222222 100644",
+            "--- a/handler.go",
+            "+++ b/handler.go",
+            "@@ -1,6 +1,7 @@",
+            " func handle() error {",
+            " \tif err := check(); err != nil {",
+            "+\t\treturn fmt.Errorf(\"check: %w\", err)",
+            "-\t\treturn err",
+            " \t}",
+            " }",
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn test_diff_view_expands_tabs_so_indentation_survives() {
+        let view = DiffView::new(42, tab_indented_diff());
+
+        let content: Vec<&str> = view
+            .all_lines
+            .iter()
+            .map(|l| l.content.as_str())
+            .filter(|c| c.contains("return") || c.contains("if err"))
+            .collect();
+
+        assert_eq!(
+            content,
+            vec![
+                " \u{20}\u{20}\u{20}\u{20}if err := check(); err != nil {",
+                "+        return fmt.Errorf(\"check: %w\", err)",
+                "-        return err",
+            ],
+            "tabs must reach the rendered content as spaces, or the file displays flush-left"
+        );
+        assert!(
+            !view.all_lines.iter().any(|l| l.content.contains('\t')),
+            "no tab may survive into a rendered line"
+        );
+    }
+
+    #[test]
+    fn test_diff_view_keeps_the_marker_out_of_the_tab_stops() {
+        let view = DiffView::new(42, tab_indented_diff());
+        let added = view
+            .all_lines
+            .iter()
+            .find(|l| l.line_type == DiffLineType::Addition)
+            .expect("an addition");
+
+        // One marker, then a full tab stop per tab — not three spaces because
+        // the marker ate a column.
+        assert!(added.content.starts_with('+'));
+        assert_eq!(
+            added.content[1..].len() - added.content[1..].trim_start().len(),
+            8,
+            "two tabs of source indent must survive as two full stops"
+        );
+    }
+
+    #[test]
+    fn test_diff_view_expands_tabs_in_the_highlighted_spans_too() {
+        // A highlighted line renders from its spans, not from `content`, so a
+        // tab surviving there would leave syntax-highlighted code sitting at a
+        // different indent from everything else.
+        let view = DiffView::new(42, tab_indented_diff());
+        let mut highlighted_lines = 0;
+        for line in &view.all_lines {
+            if let Some(ref spans) = line.syntax_highlighted {
+                highlighted_lines += 1;
+                let text: String = spans.iter().map(|(_, t)| t.as_str()).collect();
+                assert!(!text.contains('\t'), "a span kept its tab: {text:?}");
+            }
+        }
+        assert!(
+            highlighted_lines > 0,
+            "fixture produced no highlighted lines, so this proves nothing"
+        );
+    }
+
     #[test]
     fn test_diff_view_file_tree_scroll_offset_default() {
         let diff = "\
@@ -5150,6 +6560,236 @@ index 123456..789012 100644
 ";
         let view = DiffView::new(42, diff.to_string());
         assert_eq!(view.file_tree_scroll_offset, 0);
+    }
+
+    fn review_fixture() -> DiffView {
+        let diff = "\
+diff --git a/src/app.rs b/src/app.rs
+index 123456..789012 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1,1 +1,1 @@
+- old
++ new
+diff --git a/src/main.rs b/src/main.rs
+index 123456..789012 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,1 +1,1 @@
+- old
++ new
+diff --git a/README.md b/README.md
+index 123456..789012 100644
+--- a/README.md
++++ b/README.md
+@@ -1,1 +1,1 @@
+- old
++ new
+";
+        DiffView::new(42, diff.to_string())
+    }
+
+    #[test]
+    fn test_toggle_reviewed_marks_selected_file() {
+        let mut view = review_fixture();
+        // Tree (directories sort first): src/, src/app.rs, src/main.rs, README.md
+        assert_eq!(view.visible_nodes.len(), 4);
+        assert_eq!(view.review_progress(), (0, 3));
+
+        view.selected_visible_idx = 3; // README.md
+        assert_eq!(view.toggle_reviewed(), Some((1, true)));
+        assert!(view.reviewed_files.contains("README.md"));
+        assert_eq!(view.review_progress(), (1, 3));
+        assert!(view.visible_nodes[3].is_reviewed);
+        // Still listed — only the filter hides files.
+        assert_eq!(view.visible_nodes.len(), 4);
+
+        assert_eq!(view.toggle_reviewed(), Some((1, false)));
+        assert!(view.reviewed_files.is_empty());
+        assert!(!view.visible_nodes[3].is_reviewed);
+    }
+
+    #[test]
+    fn test_toggle_reviewed_on_directory_marks_every_file_below() {
+        let mut view = review_fixture();
+        view.selected_visible_idx = 0; // src/
+        assert!(view.visible_nodes[0].is_dir);
+
+        assert_eq!(view.toggle_reviewed(), Some((2, true)));
+        assert_eq!(view.review_progress(), (2, 3));
+        // The directory reads as reviewed once all of its files are.
+        assert!(view.visible_nodes[0].is_reviewed);
+
+        // Completing it also folds it, so reopen it to reach a single file.
+        view.root_node.toggle_expanded("root/src", "");
+        view.rebuild_visible_nodes();
+
+        // Unmarking one file leaves the directory pending again.
+        view.selected_visible_idx = 1; // src/app.rs
+        assert_eq!(view.toggle_reviewed(), Some((1, false)));
+        assert!(!view.visible_nodes[0].is_reviewed);
+        assert_eq!(view.review_progress(), (1, 3));
+    }
+
+    #[test]
+    fn test_hide_reviewed_filters_files_and_empty_directories() {
+        let mut view = review_fixture();
+        view.selected_visible_idx = 0; // src/
+        view.toggle_reviewed();
+
+        assert!(view.toggle_hide_reviewed());
+        // Both src files are reviewed, so the directory drops out too.
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["README.md"]);
+
+        // Unfiltering brings the completed directory back — folded, since all of
+        // its files are reviewed.
+        assert!(!view.toggle_hide_reviewed());
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+    }
+
+    #[test]
+    fn test_hide_reviewed_keeps_directory_with_pending_files_when_collapsed() {
+        let mut view = review_fixture();
+        view.reviewed_files.insert("src/app.rs".to_string());
+        view.collapse_all();
+        view.hide_reviewed = true;
+        view.rebuild_visible_nodes();
+
+        // src/ still holds an unreviewed file, so it must stay visible even
+        // though collapsing means none of its children are flattened.
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+    }
+
+    #[test]
+    fn test_completing_a_directory_folds_it() {
+        let mut view = review_fixture();
+        // Tree: src/, src/app.rs, src/main.rs, README.md
+        view.selected_visible_idx = 1; // src/app.rs
+        view.toggle_reviewed();
+        // One file left pending — the directory stays open.
+        assert!(view.visible_nodes[0].is_expanded);
+        assert_eq!(view.visible_nodes.len(), 4);
+
+        view.selected_visible_idx = 2; // src/main.rs
+        view.toggle_reviewed();
+
+        // src/ is complete: folded, and its files no longer clutter the tree.
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+        assert!(!view.visible_nodes[0].is_expanded);
+        assert!(view.visible_nodes[0].is_reviewed);
+        // The cursor follows the fold onto the directory that just completed.
+        assert_eq!(view.selected_visible_idx, 0);
+    }
+
+    #[test]
+    fn test_folding_cascades_through_nested_directories() {
+        let diff = "\
+diff --git a/a/b/c/deep.rs b/a/b/c/deep.rs
+index 123456..789012 100644
+--- a/a/b/c/deep.rs
++++ b/a/b/c/deep.rs
+@@ -1,1 +1,1 @@
+- old
++ new
+diff --git a/README.md b/README.md
+index 123456..789012 100644
+--- a/README.md
++++ b/README.md
+@@ -1,1 +1,1 @@
+- old
++ new
+";
+        let mut view = DiffView::new(42, diff.to_string());
+        assert_eq!(view.visible_nodes.len(), 5); // a, b, c, deep.rs, README.md
+
+        view.selected_visible_idx = 3; // a/b/c/deep.rs
+        view.toggle_reviewed();
+
+        // Every ancestor is complete, so the whole branch folds into `a`.
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "README.md"]);
+        assert!(!view.visible_nodes[0].is_expanded);
+    }
+
+    #[test]
+    fn test_unmarking_a_folded_directory_reopens_it() {
+        let mut view = review_fixture();
+        view.selected_visible_idx = 0; // src/
+        view.toggle_reviewed();
+        assert!(!view.visible_nodes[0].is_expanded);
+
+        // Pressing `m` again on the folded directory unmarks it and reopens it,
+        // so the files that need another pass are visible again.
+        view.toggle_reviewed();
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "app.rs", "main.rs", "README.md"]);
+        assert!(view.visible_nodes[0].is_expanded);
+    }
+
+    #[test]
+    fn test_reopened_reviewed_directory_stays_open_on_unrelated_marks() {
+        let mut view = review_fixture();
+        view.selected_visible_idx = 0; // src/
+        view.toggle_reviewed();
+        assert!(!view.visible_nodes[0].is_expanded);
+
+        // The user reopens the completed directory by hand to look again.
+        view.root_node.toggle_expanded("root/src", "");
+        view.rebuild_visible_nodes();
+        assert!(view.visible_nodes[0].is_expanded);
+
+        // Marking an unrelated file must not re-fold it: only a change in the
+        // directory's own review state moves it.
+        view.selected_visible_idx = 3; // README.md
+        view.toggle_reviewed();
+        assert!(view.visible_nodes[0].is_expanded);
+    }
+
+    #[test]
+    fn test_restore_review_state_opens_completed_directories_folded() {
+        let mut view = review_fixture();
+        let cached: HashSet<String> = ["src/app.rs", "src/main.rs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        view.restore_review_state(cached, false);
+
+        let names: Vec<&str> = view.visible_nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+        assert!(!view.visible_nodes[0].is_expanded);
+    }
+
+    #[test]
+    fn test_restore_review_state_drops_paths_no_longer_in_the_diff() {
+        let mut view = review_fixture();
+        let cached: HashSet<String> = ["src/app.rs", "deleted/elsewhere.rs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        view.restore_review_state(cached, false);
+
+        assert_eq!(
+            view.reviewed_files,
+            ["src/app.rs".to_string()].into_iter().collect()
+        );
+        assert_eq!(view.review_progress(), (1, 3));
+    }
+
+    #[test]
+    fn test_marking_with_filter_on_advances_to_the_next_file() {
+        let mut view = review_fixture();
+        view.hide_reviewed = true;
+        view.selected_visible_idx = 1; // src/app.rs
+        view.toggle_reviewed();
+
+        // app.rs vanished; the cursor keeps its slot, so the next pending file
+        // slides underneath it instead of jumping back to the top.
+        assert_eq!(view.selected_visible_idx, 1);
+        assert_eq!(view.visible_nodes[1].name, "main.rs");
     }
 
     fn mr_fixture(
@@ -5429,6 +7069,9 @@ index 123456..789012 100644
             event: "".to_string(),
             head_sha: "".to_string(),
             actor_login: "".to_string(),
+            duration_seconds: None,
+            created_at: None,
+            source: None,
         };
         let p_failed = crate::domain::pipelines::Pipeline {
             id: 2,
@@ -5440,6 +7083,9 @@ index 123456..789012 100644
             event: "".to_string(),
             head_sha: "".to_string(),
             actor_login: "".to_string(),
+            duration_seconds: None,
+            created_at: None,
+            source: None,
         };
         app.pipelines.items = vec![p_success, p_failed];
 
@@ -5606,5 +7252,182 @@ index 123456..789012 100644
             0,
             "the column gate must still apply"
         );
+    }
+
+    #[test]
+    fn pipeline_metadata_columns_filter_and_offer_values() {
+        let mut app = App::default();
+        app.pipelines.items = vec![
+            crate::domain::pipelines::Pipeline {
+                id: 1,
+                status: "success".to_string(),
+                r#ref: "main".to_string(),
+                updated_at: String::new(),
+                name: "CI".to_string(),
+                display_title: "Build".to_string(),
+                event: "push".to_string(),
+                head_sha: "abc123".to_string(),
+                actor_login: "alice".to_string(),
+                duration_seconds: Some(125),
+                created_at: Some("2026-01-01T00:00:00Z".to_string()),
+                source: Some("push".to_string()),
+            },
+            crate::domain::pipelines::Pipeline {
+                id: 2,
+                status: "failed".to_string(),
+                r#ref: "main".to_string(),
+                updated_at: String::new(),
+                name: "Deploy".to_string(),
+                display_title: "Release".to_string(),
+                event: "schedule".to_string(),
+                head_sha: "def456".to_string(),
+                actor_login: "bob".to_string(),
+                duration_seconds: Some(65),
+                created_at: Some("2026-01-02T00:00:00Z".to_string()),
+                source: Some("schedule".to_string()),
+            },
+        ];
+        app.column_filters
+            .entry(Tab::Pipelines)
+            .or_default()
+            .insert(
+                "Actor".to_string(),
+                ["alice".to_string()].into_iter().collect(),
+            );
+
+        let filtered = app.filtered_pipelines();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 1);
+        assert!(
+            app.collect_unique_column_values(Tab::Pipelines, "Duration")
+                .contains(&"2m 5s".to_string())
+        );
+        assert!(
+            app.collect_unique_column_values(Tab::Pipelines, "Source")
+                .contains(&"schedule".to_string())
+        );
+    }
+
+    #[test]
+    fn show_error_sets_toast_and_marks_running_command() {
+        let mut app = App::default();
+        app.terminal_commands.push(TerminalCommand {
+            timestamp: String::new(),
+            command: "glab mr list".to_string(),
+            status: "Running".to_string(),
+        });
+
+        app.show_error("boom".to_string());
+
+        assert_eq!(app.error_message, Some("boom".to_string()));
+        assert!(app.error_message_at.is_some());
+        assert_eq!(app.terminal_commands[0].status, "Failed: boom");
+    }
+
+    #[test]
+    fn show_error_prefers_cli_command_over_older_running() {
+        let mut app = App::default();
+        app.terminal_commands.push(TerminalCommand {
+            timestamp: String::new(),
+            command: "deferred task".to_string(),
+            status: "Running".to_string(),
+        });
+        app.terminal_commands.push(TerminalCommand {
+            timestamp: String::new(),
+            command: "gh pr list".to_string(),
+            status: "Running".to_string(),
+        });
+
+        app.show_error("boom".to_string());
+
+        assert_eq!(app.terminal_commands[0].status, "Running");
+        assert_eq!(app.terminal_commands[1].status, "Failed: boom");
+    }
+
+    #[test]
+    fn show_error_falls_back_to_most_recent_running_when_no_cli() {
+        let mut app = App::default();
+        app.terminal_commands.push(TerminalCommand {
+            timestamp: String::new(),
+            command: "deferred task".to_string(),
+            status: "Running".to_string(),
+        });
+
+        app.show_error("boom".to_string());
+
+        assert_eq!(app.terminal_commands[0].status, "Failed: boom");
+    }
+
+    #[test]
+    fn show_error_leaves_completed_commands_untouched() {
+        let mut app = App::default();
+        app.terminal_commands.push(TerminalCommand {
+            timestamp: String::new(),
+            command: "glab mr list".to_string(),
+            status: "Success".to_string(),
+        });
+
+        app.show_error("boom".to_string());
+
+        assert_eq!(app.terminal_commands[0].status, "Success");
+    }
+
+    #[test]
+    fn pipeline_ref_is_searchable_and_filterable_by_its_displayed_text() {
+        // GitLab MR pipelines carry `refs/merge-requests/<iid>/head`, but the
+        // Ref cell shows "MR !<iid>". Searching or filtering by what the row
+        // actually says used to match nothing, so a pipeline sitting visibly in
+        // the table looked missing.
+        let mut app = App::default();
+        app.pipelines.items = vec![crate::domain::pipelines::Pipeline {
+            id: 22598077,
+            status: "running".to_string(),
+            r#ref: "refs/merge-requests/2208/head".to_string(),
+            updated_at: String::new(),
+            name: String::new(),
+            display_title: String::new(),
+            event: "merge_request_event".to_string(),
+            head_sha: "abc123".to_string(),
+            actor_login: "alice".to_string(),
+            duration_seconds: None,
+            created_at: None,
+            source: Some("merge_request_event".to_string()),
+        }];
+        let cols: std::collections::HashSet<String> = ["Ref".to_string()].into_iter().collect();
+        let jobs = std::collections::HashMap::new();
+
+        for query in ["MR !2208", "2208", "merge-requests"] {
+            assert_eq!(
+                App::filter_pipelines_list(&app.pipelines.items, query, &jobs, &cols).len(),
+                1,
+                "search for {query:?} must find the MR pipeline"
+            );
+        }
+
+        // The picker offers the displayed text …
+        let offered = app.collect_unique_column_values(Tab::Pipelines, "Ref");
+        assert_eq!(offered, vec!["MR !2208".to_string()]);
+
+        // … and filtering by it keeps the row.
+        app.column_filters
+            .entry(Tab::Pipelines)
+            .or_default()
+            .insert(
+                "Ref".to_string(),
+                ["MR !2208".to_string()].into_iter().collect(),
+            );
+        assert_eq!(app.filtered_pipelines().len(), 1);
+
+        // A filter saved before the cell switched to `format_ref` still works.
+        app.column_filters
+            .entry(Tab::Pipelines)
+            .or_default()
+            .insert(
+                "Ref".to_string(),
+                ["refs/merge-requests/2208/head".to_string()]
+                    .into_iter()
+                    .collect(),
+            );
+        assert_eq!(app.filtered_pipelines().len(), 1);
     }
 }

@@ -1,4 +1,5 @@
 use crate::backend::{Backend, BackendKind};
+use crate::config::Config;
 use anyhow::{Context, Result};
 
 pub struct GitlabClient {
@@ -14,7 +15,7 @@ impl GitlabClient {
         self.backend.kind()
     }
 
-    pub async fn new() -> Result<Self> {
+    pub async fn new(config: &Config) -> Result<Self> {
         let is_github = match tokio::process::Command::new("git")
             .args(["remote", "get-url", "origin"])
             .output()
@@ -22,9 +23,9 @@ impl GitlabClient {
         {
             Ok(output) if output.status.success() => {
                 let url = String::from_utf8_lossy(&output.stdout);
-                url.contains("github.com")
+                crate::git_helpers::detect_backend(&url, config.backend).is_github()
             }
-            _ => false,
+            _ => config.backend.is_some_and(BackendKind::is_github),
         };
         let backend = crate::backend::create_backend(is_github);
         Ok(Self {
@@ -192,9 +193,10 @@ impl GitlabClient {
         squash: bool,
         delete_branch: bool,
         strategy: Option<&str>,
+        auto_merge: bool,
     ) -> Result<()> {
         self.backend
-            .merge_mr(project, iid, squash, delete_branch, strategy)
+            .merge_mr(project, iid, squash, delete_branch, strategy, auto_merge)
             .await
     }
 
@@ -439,6 +441,37 @@ impl GitlabClient {
             .update_mr_target_branch(project, iid, branch)
             .await
     }
+    pub async fn create_branch(
+        &self,
+        project: &str,
+        branch_name: &str,
+        ref_branch: &str,
+    ) -> Result<()> {
+        self.backend
+            .create_branch(project, branch_name, ref_branch)
+            .await
+    }
+
+    pub async fn update_milestone(
+        &self,
+        project: &str,
+        milestone_iid: u64,
+        title: &str,
+        description: &str,
+        start_date: Option<&str>,
+        due_date: Option<&str>,
+    ) -> Result<()> {
+        self.backend
+            .update_milestone(
+                project,
+                milestone_iid,
+                title,
+                description,
+                start_date,
+                due_date,
+            )
+            .await
+    }
     pub async fn open_in_browser(&self, project: &str, entity: &str, id: &str) -> Result<()> {
         self.backend.open_in_browser(project, entity, id).await
     }
@@ -508,7 +541,7 @@ impl GitlabClient {
             return Ok(());
         }
         let target = if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
-            "None"
+            "--"
         } else {
             trimmed
         };
@@ -575,7 +608,7 @@ impl GitlabClient {
             return Ok(());
         }
         let target = if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
-            "None"
+            "--"
         } else {
             trimmed
         };

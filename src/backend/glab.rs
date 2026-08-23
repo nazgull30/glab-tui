@@ -444,6 +444,46 @@ impl GlabBackend {
             format!("query={}", query),
         ]
     }
+
+    fn merge_args(
+        project: &str,
+        iid: u64,
+        squash: bool,
+        delete_branch: bool,
+        strategy: Option<&str>,
+        auto_merge: bool,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "mr".into(),
+            "merge".into(),
+            iid.to_string(),
+            "-R".into(),
+            project.into(),
+        ];
+        if squash {
+            args.push("--squash".into());
+        }
+        if delete_branch {
+            args.push("--remove-source-branch".into());
+        }
+        if let Some(s) = strategy {
+            match s {
+                "rebase" => args.push("--rebase".into()),
+                // "merge" and "squash" are the default behaviors — squash
+                // is set via the `squash` flag above, and plain merge is
+                // implicit when no flag is passed.
+                "merge" | "squash" => {}
+                other => debug_assert!(false, "unknown merge strategy: {other}"),
+            }
+        }
+        if auto_merge {
+            args.push("--auto-merge=true".into());
+        } else {
+            args.push("--auto-merge=false".into());
+        }
+        args.push("--yes".into());
+        args
+    }
 }
 
 #[async_trait]
@@ -808,7 +848,7 @@ impl Backend for GlabBackend {
     }
 
     async fn update_issue_milestone(&self, project: &str, iid: u64, milestone: &str) -> Result<()> {
-        let val = if milestone == "None" || milestone.is_empty() {
+        let val = if milestone == "--" || milestone.is_empty() {
             "0"
         } else {
             milestone
@@ -1016,6 +1056,9 @@ impl Backend for GlabBackend {
                         event: String::new(),
                         head_sha: String::new(),
                         actor_login: String::new(),
+                        duration_seconds: None,
+                        created_at: None,
+                        source: None,
                     }),
                     blocking_discussions_resolved: m.blocking_discussions_resolved,
                     approval: None,
@@ -1132,6 +1175,9 @@ impl Backend for GlabBackend {
                 event: String::new(),
                 head_sha: String::new(),
                 actor_login: String::new(),
+                duration_seconds: None,
+                created_at: None,
+                source: None,
             }),
             blocking_discussions_resolved: m.blocking_discussions_resolved,
             approval: None,
@@ -1314,23 +1360,9 @@ impl Backend for GlabBackend {
         squash: bool,
         delete_branch: bool,
         strategy: Option<&str>,
+        auto_merge: bool,
     ) -> Result<()> {
-        let mut args: Vec<String> = vec![
-            "mr".into(),
-            "merge".into(),
-            iid.to_string(),
-            "-R".into(),
-            project.into(),
-        ];
-        if squash {
-            args.push("--squash".into());
-        }
-        if delete_branch {
-            args.push("--remove-source-branch".into());
-        }
-        if let Some(s) = strategy {
-            args.push(format!("--{}", s));
-        }
+        let args = Self::merge_args(project, iid, squash, delete_branch, strategy, auto_merge);
         let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         self.run_glab(&args_refs, "MERGING MR").await?;
         Ok(())
@@ -1561,7 +1593,7 @@ impl Backend for GlabBackend {
     }
 
     async fn update_mr_milestone(&self, project: &str, iid: u64, milestone: &str) -> Result<()> {
-        let val = if milestone == "None" || milestone.is_empty() {
+        let val = if milestone == "--" || milestone.is_empty() {
             "0"
         } else {
             milestone
@@ -1608,24 +1640,19 @@ impl Backend for GlabBackend {
         per_request: usize,
     ) -> Result<Vec<Pipeline>> {
         let pages = page_count(page_size, per_request);
-        // Every page is issued at once, so there is no last-page detection to
-        // stop early on: a repo with fewer pipelines than the budget pays for
-        // a few requests that come back empty, which merge harmlessly. That is
-        // the price of not serialising the round trips, and at the default
-        // `api_per_page = 100` it is still a single request.
+        let encoded = Self::encode_path(project);
+
+        // `glab ci list` returns only the basic fields (id, status, ref,
+        // updated_at), so the metadata the Pipelines tab now exposes
+        // (created_at, duration, source, sha, user) requires the raw API.
+        // Concurrently fan out across pages so the first paint is not
+        // serialised on long histories. `run_glab_concurrent` already caps
+        // the in-flight subprocesses.
         let requests: Vec<Vec<String>> = (1..=pages)
             .map(|page| {
                 vec![
-                    "ci".to_string(),
-                    "list".to_string(),
-                    "--output".to_string(),
-                    "json".to_string(),
-                    "-R".to_string(),
-                    project.to_string(),
-                    "--page".to_string(),
-                    page.to_string(),
-                    "--per-page".to_string(),
-                    per_request.to_string(),
+                    "api".to_string(),
+                    format!("/projects/{encoded}/pipelines?per_page={per_request}&page={page}"),
                 ]
             })
             .collect();
@@ -1633,27 +1660,46 @@ impl Backend for GlabBackend {
             run_glab_concurrent(self.tx.clone(), requests, "Fetching Pipelines").await,
         )?;
 
+        #[derive(Deserialize)]
+        struct GiUser {
+            username: Option<String>,
+            name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GiPipe {
+            id: u64,
+            status: String,
+            #[serde(rename = "ref")]
+            pipe_ref: String,
+            updated_at: String,
+            created_at: Option<String>,
+            duration: Option<f64>,
+            source: Option<String>,
+            sha: Option<String>,
+            user: Option<GiUser>,
+        }
+
         let mut all: Vec<Pipeline> = Vec::new();
         for raw in responses {
-            #[derive(Deserialize)]
-            struct GiPipe {
-                id: u64,
-                status: String,
-                #[serde(rename = "ref")]
-                pipe_ref: String,
-                updated_at: String,
-            }
-            let pipes: Vec<GiPipe> = serde_json::from_str(&raw).unwrap_or_default();
-            all.extend(pipes.into_iter().map(|p| Pipeline {
-                id: p.id,
-                status: p.status,
-                r#ref: p.pipe_ref,
-                updated_at: p.updated_at,
-                name: String::new(),
-                display_title: String::new(),
-                event: String::new(),
-                head_sha: String::new(),
-                actor_login: String::new(),
+            let pipes: Vec<GiPipe> = serde_json::from_str(&raw)?;
+            all.extend(pipes.into_iter().map(|p| {
+                Pipeline {
+                    id: p.id,
+                    status: p.status,
+                    r#ref: p.pipe_ref,
+                    updated_at: p.updated_at,
+                    name: String::new(),
+                    display_title: String::new(),
+                    event: p.source.clone().unwrap_or_default(),
+                    head_sha: p.sha.unwrap_or_default(),
+                    actor_login: p
+                        .user
+                        .and_then(|u| u.username.or(u.name))
+                        .unwrap_or_default(),
+                    duration_seconds: p.duration.map(|d| d.max(0.0) as u64),
+                    created_at: p.created_at,
+                    source: p.source,
+                }
             }));
         }
         Ok(all)
@@ -1689,6 +1735,9 @@ impl Backend for GlabBackend {
                 stage: j.stage,
                 name: j.name,
                 matrix: None,
+                duration_seconds: None,
+                runner: None,
+                needs: Vec::new(),
             })
             .collect();
         Ok(crate::domain::pipelines::process_pipeline_jobs(all_jobs))
@@ -1960,7 +2009,7 @@ impl Backend for GlabBackend {
         self.run_glab(
             &[
                 "release",
-                "update",
+                "create",
                 tag_name,
                 "-R",
                 project,
@@ -1994,7 +2043,7 @@ impl Backend for GlabBackend {
                     "list",
                     "--output",
                     "json",
-                    "-R",
+                    "--project",
                     project,
                     "--per-page",
                     &page_size.to_string(),
@@ -2038,15 +2087,20 @@ impl Backend for GlabBackend {
         &self,
         project: &str,
         milestone_iid: u64,
+        milestone_title: &str,
         page_size: usize,
     ) -> Result<Vec<Issue>> {
+        // `glab issue list --milestone` filters by milestone **title**, not
+        // iid/id — passing the iid silently returns an empty list, which made
+        // milestone progress render as 0%. The title is resolved at the call
+        // site and passed through the domain layer.
         let raw = self
             .run_glab(
                 &[
                     "issue",
                     "list",
                     "--milestone",
-                    &milestone_iid.to_string(),
+                    milestone_title,
                     "--all",
                     "--output",
                     "json",
@@ -2196,9 +2250,11 @@ impl Backend for GlabBackend {
             project.to_string(),
             "--title".into(),
             title.into(),
-            "--description".into(),
-            description.into(),
         ];
+        if !description.is_empty() {
+            args.push("--description".into());
+            args.push(description.into());
+        }
         if let Some(start) = start_date {
             if !start.is_empty() {
                 args.push("--start-date".into());
@@ -2555,6 +2611,15 @@ impl Backend for GlabBackend {
         Ok(())
     }
 
+    async fn open_workflow_in_browser(&self, project: &str, workflow: &str) -> Result<()> {
+        self.run_glab(
+            &["ci", "view", workflow, "-R", project, "-w"],
+            "OPENING PIPELINE IN BROWSER",
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn open_job_in_browser(&self, _project: &str, id: &str) -> Result<()> {
         self.run_glab(&["job", "view", id, "-w"], "OPENING IN BROWSER")
             .await?;
@@ -2661,6 +2726,41 @@ impl Backend for GlabBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_args_skip_confirmation_prompt() {
+        let args = GlabBackend::merge_args("group/project", 42, true, true, None, false);
+
+        assert_eq!(
+            args,
+            vec![
+                "mr",
+                "merge",
+                "42",
+                "-R",
+                "group/project",
+                "--squash",
+                "--remove-source-branch",
+                "--auto-merge=false",
+                "--yes",
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_args_rebase_strategy_adds_rebase_flag() {
+        let args =
+            GlabBackend::merge_args("group/project", 42, false, false, Some("rebase"), false);
+        assert!(args.contains(&"--rebase".to_string()));
+        assert!(!args.contains(&"--squash".to_string()));
+    }
+
+    #[test]
+    fn merge_args_merge_strategy_is_default() {
+        let args = GlabBackend::merge_args("group/project", 42, false, false, Some("merge"), false);
+        assert!(!args.contains(&"--rebase".to_string()));
+        assert!(!args.contains(&"--squash".to_string()));
+    }
 
     // ── iid batching (GraphQL 100-node connection cap) ──
 
