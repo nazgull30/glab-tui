@@ -314,6 +314,19 @@ pub fn spawn_refresh_active_tab(
                     }
                 }
             }
+            app::Tab::Wiki => {
+                match domain::wiki::list_wiki_pages(&client, &project_context).await {
+                    Ok(pages) => {
+                        let _ = tx.send(Event::WikiPagesFetched(pages));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::FetchFailed(
+                            tab,
+                            format!("Failed to fetch wiki pages: {}", e),
+                        ));
+                    }
+                }
+            }
             app::Tab::Terminal => {}
         }
     });

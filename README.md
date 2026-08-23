@@ -67,6 +67,7 @@ A terminal user interface (TUI) for GitLab and GitHub, built on top of [`glab`](
 - **Milestones** — progress bar column, inline editing, and milestone issue caching
 - **Branches** — browse branches with default/protected markers; create and delete branches inline
 - **Environments & Deployments** — browse environments and their deployment status, drilling into deployment history with `Enter`
+- **Wiki (GitLab)** — browse project wiki pages with fuzzy search; press `Enter` to load and preview a page's Markdown in the details pane (GitLab only — GitHub exposes no wiki REST API)
 - **Terminal** — live log of every `glab`/`gh` command the TUI executes, with success/failure status
 - **Real label colors** — the Labels column renders each label with its actual color from the API (`glab label list` / `gh label list`), falling back to the theme palette for light GitHub-style background-fill colors; toggle with `fetch_label_colors` in `config.toml`
 - **Columns Config Modal** — press `Tab` / `,` to open a centered popup overlay to toggle column visibility (`Space`), group by any column, set sort order, page size, and theme
@@ -333,7 +334,7 @@ glab-tui repos                      # list recently-used repositories
 
 ## Filtering, Grouping & Columns
 
-Every table tab (Issues, MRs/PRs, Pipelines, Jobs, Runners, Releases, Todos, Milestones, Branches, Environments) can be tailored with column visibility, value-based filters, grouping, and sort order — all from a single **Configure View** popup.
+Every table tab (Issues, MRs/PRs, Pipelines, Jobs, Runners, Releases, Todos, Milestones, Branches, Environments, Wiki) can be tailored with column visibility, value-based filters, grouping, and sort order — all from a single **Configure View** popup.
 
 ### Column configuration & value-based filtering
 
@@ -616,6 +617,18 @@ On GitLab this tab shows **Todos**; on GitHub it shows **Notifications**.
 
 ---
 
+### Wiki tab (GitLab only)
+
+Browse project wiki pages. The tab is hidden on GitHub repositories, which expose no REST API for wiki content.
+
+> Remappable via `[keybindings.wiki]` in `config.toml`.
+
+| Key | Action | Config |
+|---|---|---|
+| `Enter` | Load and preview the selected page's Markdown in the details pane | `view_page` |
+
+---
+
 ### Terminal tab
 
 Logs every `glab` / `gh` command the TUI executes, with success/failure status.
@@ -703,7 +716,8 @@ src/
 │   ├── milestones.rs# Milestone type + list/edit
 │   ├── notifications.rs # Todo/notification type + list
 │   ├── branches.rs  # Branch type + list/create/delete
-│   └── deployments.rs # Environment + Deployment types
+│   ├── deployments.rs # Environment + Deployment types
+│   └── wiki.rs      # WikiPage type + list/get (GitLab only)
 ├── handlers/        # Keypress handlers
 │   ├── mod.rs
 │   ├── tabs.rs      # Per-tab keybinding handlers

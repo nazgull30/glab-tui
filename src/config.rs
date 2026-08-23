@@ -67,6 +67,7 @@ pub struct Icons {
     pub tab_milestone: String,
     pub tab_branch: String,
     pub tab_environment: String,
+    pub tab_wiki: String,
     pub tab_terminal: String,
     pub status_success: String,
     pub status_failed: String,
@@ -171,6 +172,7 @@ impl Icons {
             tab_milestone: "\u{f45d}".to_string(),
             tab_branch: "\u{f418}".to_string(),
             tab_environment: "\u{f450}".to_string(),
+            tab_wiki: "\u{f441}".to_string(),
             tab_terminal: "\u{f489}".to_string(),
             status_success: "\u{f49e}".to_string(),
             status_failed: "\u{f52f}".to_string(),
@@ -824,6 +826,12 @@ pub struct KeybindingEnvironments {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeybindingWiki {
+    #[serde(default)]
+    pub view_page: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeybindingTerminal {
     #[serde(default)]
     pub toggle_wrap: String,
@@ -853,6 +861,8 @@ pub struct KeybindingConfig {
     pub branches: KeybindingBranches,
     #[serde(default)]
     pub environments: KeybindingEnvironments,
+    #[serde(default)]
+    pub wiki: KeybindingWiki,
     #[serde(default)]
     pub terminal: KeybindingTerminal,
 }
@@ -929,6 +939,7 @@ keybind_defaults! {
     def_create_branch = "n",
     def_delete_branch = "d",
     def_view_deployments = "Enter",
+    def_view_wiki_page = "Enter",
     def_toggle_terminal_wrap = "w",
 }
 
@@ -1081,6 +1092,14 @@ impl Default for KeybindingEnvironments {
     }
 }
 
+impl Default for KeybindingWiki {
+    fn default() -> Self {
+        Self {
+            view_page: def_view_wiki_page(),
+        }
+    }
+}
+
 impl Default for KeybindingTerminal {
     fn default() -> Self {
         Self {
@@ -1103,6 +1122,7 @@ impl Default for KeybindingConfig {
             todos: KeybindingTodos::default(),
             branches: KeybindingBranches::default(),
             environments: KeybindingEnvironments::default(),
+            wiki: KeybindingWiki::default(),
             terminal: KeybindingTerminal::default(),
         }
     }
@@ -1188,6 +1208,7 @@ pub struct Config {
     pub milestones: PaneConfig,
     pub branches: PaneConfig,
     pub environments: PaneConfig,
+    pub wiki: PaneConfig,
     pub terminal: PaneConfig,
 }
 
@@ -1214,6 +1235,7 @@ impl Default for Config {
             milestones: PaneConfig::default(),
             branches: PaneConfig::default(),
             environments: PaneConfig::default(),
+            wiki: PaneConfig::default(),
             terminal: PaneConfig::default(),
         }
     }

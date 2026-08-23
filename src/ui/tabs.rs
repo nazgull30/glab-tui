@@ -3116,6 +3116,132 @@ pub(crate) fn render_tab_environments(
     }
 }
 
+pub(crate) fn render_tab_wiki(
+    f: &mut Frame,
+    app: &mut App,
+    content_area: Rect,
+    detail_rect: Rect,
+    main_block: Block<'_>,
+    highlight_style: Style,
+    header_style: Style,
+) {
+    let theme = THEME.read().unwrap();
+    let icons = crate::config::ICONS.read().unwrap();
+    if app.wiki.items.is_empty() && app.loading_tabs.contains(&app.active_tab) {
+        f.render_widget(
+            Paragraph::new(format!(
+                "\n\n {} Loading wiki pages...",
+                icons.label_loading
+            ))
+            .alignment(Alignment::Center)
+            .block(main_block.clone())
+            .style(Style::default().fg(theme.text_muted)),
+            content_area,
+        );
+    } else {
+        let default_set = std::collections::HashSet::new();
+        let enabled_cols = app.enabled_columns.get(&Tab::Wiki).unwrap_or(&default_set);
+        let filtered = App::filter_wiki_list(&app.wiki.items, &app.search_query, enabled_cols);
+        let rows = filtered.iter().enumerate().map(|(idx, p)| {
+            let is_selected = app.wiki.state.selected() == Some(idx);
+            let row_style = if is_selected {
+                highlight_style
+            } else {
+                Style::default()
+            };
+            let mut cells = Vec::new();
+            if app.is_column_visible(Tab::Wiki, "Title") {
+                cells.push(super::helpers::render_fuzzy_cell(
+                    &p.title,
+                    &app.search_query,
+                    is_selected,
+                    false,
+                    row_style,
+                    Alignment::Left,
+                ));
+            }
+            if app.is_column_visible(Tab::Wiki, "Slug") {
+                cells.push(super::helpers::render_fuzzy_cell(
+                    &p.slug,
+                    &app.search_query,
+                    is_selected,
+                    false,
+                    row_style,
+                    Alignment::Left,
+                ));
+            }
+            if app.is_column_visible(Tab::Wiki, "Updated") {
+                let updated = p
+                    .updated_at
+                    .as_deref()
+                    .map(time_ago)
+                    .unwrap_or_else(|| "-".to_string());
+                cells.push(Cell::from(Span::styled(
+                    updated,
+                    Style::default().fg(theme.text_muted),
+                )));
+            }
+            Row::new(cells).style(row_style).height(1)
+        });
+
+        let cols = Tab::Wiki.columns(app.kind());
+        let widths: Vec<Constraint> = cols
+            .iter()
+            .filter(|c| app.is_column_visible(Tab::Wiki, c))
+            .map(|c| match *c {
+                "Title" => col_w(content_area.width, 32),
+                "Slug" => Constraint::Fill(1),
+                "Updated" => Constraint::Length(14),
+                _ => Constraint::Fill(1),
+            })
+            .collect();
+
+        let table = Table::new(rows, widths)
+            .header(
+                Row::new(
+                    cols.iter()
+                        .filter(|c| app.is_column_visible(Tab::Wiki, c))
+                        .map(|c| Cell::from(*c).style(header_style)),
+                )
+                .height(1),
+            )
+            .block(main_block.clone())
+            .row_highlight_style(highlight_style)
+            .highlight_symbol(format!(" {} ", icons.highlight_arrow));
+
+        f.render_stateful_widget(table, content_area, &mut app.wiki.state);
+
+        // Detail pane — markdown preview once the page has been fetched.
+        if let Some(idx) = app.wiki.state.selected() {
+            if let Some(page) = filtered.get(idx) {
+                let doc = crate::entity_editor::build_wiki_document(page);
+                super::inspector::render_entity_inspector(
+                    f,
+                    &doc,
+                    detail_rect,
+                    super::inspector::InspectorMode::ReadOnly {
+                        scroll: app.detail_scroll,
+                        title_suffix: "",
+                    },
+                    &app.label_colors,
+                );
+            }
+        } else {
+            f.render_widget(
+                Paragraph::new("Select a wiki page to view details...")
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(format!(" {} Preview ", icons.label_details))
+                            .border_style(Style::default().fg(theme.border)),
+                    )
+                    .style(Style::default().fg(theme.text_muted)),
+                detail_rect,
+            );
+        }
+    }
+}
+
 pub(crate) fn render_tab_terminal(
     f: &mut Frame,
     app: &mut App,

@@ -215,11 +215,12 @@ pub enum Tab {
     Milestones,
     Branches,
     Environments,
+    Wiki,
     Terminal,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 11] = [
+    pub const ALL: [Tab; 12] = [
         Tab::Issues,
         Tab::MergeRequests,
         Tab::Pipelines,
@@ -230,6 +231,7 @@ impl Tab {
         Tab::Milestones,
         Tab::Branches,
         Tab::Environments,
+        Tab::Wiki,
         Tab::Terminal,
     ];
 
@@ -245,6 +247,7 @@ impl Tab {
             Tab::Milestones => "milestones",
             Tab::Branches => "branches",
             Tab::Environments => "environments",
+            Tab::Wiki => "wiki",
             Tab::Terminal => "terminal",
         }
     }
@@ -257,6 +260,7 @@ impl Tab {
             | Tab::Milestones
             | Tab::Branches
             | Tab::Environments
+            | Tab::Wiki
             | Tab::Terminal => false,
         }
     }
@@ -273,6 +277,7 @@ impl Tab {
             "milestones" => Some(Tab::Milestones),
             "branches" => Some(Tab::Branches),
             "environments" => Some(Tab::Environments),
+            "wiki" => Some(Tab::Wiki),
             "terminal" => Some(Tab::Terminal),
             _ => None,
         }
@@ -309,6 +314,7 @@ impl Tab {
             Tab::Milestones => format!("{} Milestones", icons.tab_milestone),
             Tab::Branches => format!("{} Branches", icons.tab_branch),
             Tab::Environments => format!("{} Environments", icons.tab_environment),
+            Tab::Wiki => format!("{} Wiki", icons.tab_wiki),
             Tab::Terminal => format!("{} Terminal", icons.tab_terminal),
         }
     }
@@ -385,6 +391,7 @@ impl Tab {
             Tab::Milestones => vec!["ID", "State", "Title", "Progress", "Due Date"],
             Tab::Branches => vec!["Name", "Default", "Protected", "SHA"],
             Tab::Environments => vec!["Name", "State", "Deployment Status", "URL"],
+            Tab::Wiki => vec!["Title", "Slug", "Updated"],
             Tab::Terminal => vec![],
         }
     }
@@ -429,12 +436,20 @@ impl Tab {
             Tab::Milestones => vec!["ID", "State", "Title", "Progress", "Due Date"],
             Tab::Branches => vec!["Name", "Default", "Protected"],
             Tab::Environments => vec!["Name", "State", "Deployment Status"],
+            Tab::Wiki => vec!["Title", "Slug", "Updated"],
             Tab::Terminal => vec![],
         }
     }
 
-    pub fn available_on_platform(&self, _kind: BackendKind) -> bool {
-        true
+    /// Platform gating. `Wiki` exists only on GitLab: GitHub exposes no REST
+    /// API for wiki content (and `gh` has no wiki subcommand), so the tab is
+    /// hidden entirely on GitHub repos via `available_tabs()`.
+    pub fn available_on_platform(&self, kind: BackendKind) -> bool {
+        if matches!(self, Tab::Wiki) {
+            kind.is_gitlab()
+        } else {
+            true
+        }
     }
 }
 
@@ -2854,6 +2869,7 @@ pub struct App {
     pub terminal_scroll: usize,
     pub branches: StatefulTable<crate::domain::branches::Branch>,
     pub environments: StatefulTable<crate::domain::deployments::Environment>,
+    pub wiki: StatefulTable<crate::domain::wiki::WikiPage>,
     pub deployments: StatefulTable<crate::domain::deployments::Deployment>,
     pub group_by_column: std::collections::HashMap<Tab, Option<String>>,
     pub group_ascending: std::collections::HashMap<Tab, bool>,
@@ -2967,6 +2983,7 @@ impl Default for App {
             terminal_scroll: 0,
             branches: StatefulTable::with_items(vec![]),
             environments: StatefulTable::with_items(vec![]),
+            wiki: StatefulTable::with_items(vec![]),
             deployments: StatefulTable::with_items(vec![]),
             group_by_column: std::collections::HashMap::new(),
             group_ascending: std::collections::HashMap::new(),
@@ -3050,6 +3067,7 @@ impl App {
             Tab::Milestones => Some(&mut self.milestones.state),
             Tab::Branches => Some(&mut self.branches.state),
             Tab::Environments => Some(&mut self.environments.state),
+            Tab::Wiki => Some(&mut self.wiki.state),
             Tab::Terminal => None,
         }
     }
@@ -3157,6 +3175,7 @@ impl App {
                 Tab::Milestones => &self.config.milestones,
                 Tab::Branches => &self.config.branches,
                 Tab::Environments => &self.config.environments,
+                Tab::Wiki => &self.config.wiki,
                 Tab::Terminal => &self.config.terminal,
             };
             if let Some(cols) = &pane.columns {
@@ -4566,6 +4585,53 @@ impl App {
         list
     }
 
+    pub fn filter_wiki_list<'a>(
+        items: &'a [crate::domain::wiki::WikiPage],
+        query: &str,
+        enabled_cols: &std::collections::HashSet<String>,
+    ) -> Vec<&'a crate::domain::wiki::WikiPage> {
+        if query.trim().is_empty() {
+            return items.iter().collect();
+        }
+        let matcher = &*FUZZY_MATCHER;
+        let q = query.trim();
+        items
+            .iter()
+            .filter(|item| {
+                let mut matches = false;
+                let mut check_match = |text: &str| {
+                    if matcher.fuzzy_match(text, q).is_some() {
+                        matches = true;
+                    }
+                };
+                if enabled_cols.contains("Title") {
+                    check_match(&item.title);
+                }
+                if enabled_cols.contains("Slug") {
+                    check_match(&item.slug);
+                }
+                matches
+            })
+            .collect()
+    }
+
+    pub fn filtered_wiki(&self) -> Vec<&crate::domain::wiki::WikiPage> {
+        let default_set = std::collections::HashSet::new();
+        let enabled_cols = self.enabled_columns.get(&Tab::Wiki).unwrap_or(&default_set);
+        let mut list = Self::filter_wiki_list(&self.wiki.items, &self.search_query, enabled_cols);
+        Self::apply_column_filters(
+            &mut list,
+            &self.column_filters,
+            Tab::Wiki,
+            |item, col| match col {
+                "Title" => vec![item.title.clone()],
+                "Slug" => vec![item.slug.clone()],
+                _ => vec![],
+            },
+        );
+        list
+    }
+
     /// Canonicalise a saved filter value to the display string that
     /// `mr_filter_values` / issue filter functions now produce.
     ///
@@ -4927,6 +4993,19 @@ impl App {
                             if let Some(ref d) = item.last_deployment {
                                 values.insert(d.status.clone());
                             }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Tab::Wiki => {
+                for item in &self.wiki.items {
+                    match col {
+                        "Title" => {
+                            values.insert(item.title.clone());
+                        }
+                        "Slug" => {
+                            values.insert(item.slug.clone());
                         }
                         _ => {}
                     }
@@ -5363,6 +5442,24 @@ impl App {
                     }
                 }
             }
+            Tab::Wiki => {
+                let len = self.filtered_wiki().len();
+                let sel = self.wiki.state.selected();
+                if len == 0 {
+                    self.wiki.state.select(None);
+                } else {
+                    match sel {
+                        Some(idx) => {
+                            if idx >= len {
+                                self.wiki.state.select(Some(len - 1));
+                            }
+                        }
+                        None => {
+                            self.wiki.state.select(Some(0));
+                        }
+                    }
+                }
+            }
             Tab::Terminal => {}
         }
         self.rebuild_group_map();
@@ -5480,6 +5577,14 @@ impl App {
             &self.group_ascending,
             &mut cfg.environments,
         );
+        sync_pane(
+            Tab::Wiki,
+            &self.enabled_columns,
+            &self.column_filters,
+            &self.group_by_column,
+            &self.group_ascending,
+            &mut cfg.wiki,
+        );
 
         if let Err(e) = cfg.save_layout(target) {
             eprintln!("Failed to save layout: {}", e);
@@ -5490,6 +5595,30 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wiki_tab_string_roundtrip() {
+        assert_eq!(Tab::Wiki.to_str(), "wiki");
+        assert_eq!(Tab::from_str("wiki"), Some(Tab::Wiki));
+        // Config/cache keys are case-insensitive.
+        assert_eq!(Tab::from_str("WIKI"), Some(Tab::Wiki));
+    }
+
+    #[test]
+    fn test_wiki_tab_platform_gating() {
+        // The Wiki tab is GitLab-only: GitHub exposes no REST API for wiki
+        // content, so `available_tabs()` must hide it on GitHub repos.
+        assert!(Tab::Wiki.available_on_platform(BackendKind::GitLab));
+        assert!(!Tab::Wiki.available_on_platform(BackendKind::GitHub));
+        // Every other tab stays available on both platforms.
+        for tab in Tab::ALL {
+            if tab == Tab::Wiki {
+                continue;
+            }
+            assert!(tab.available_on_platform(BackendKind::GitLab));
+            assert!(tab.available_on_platform(BackendKind::GitHub));
+        }
+    }
 
     #[test]
     fn test_date_picker_navigation() {

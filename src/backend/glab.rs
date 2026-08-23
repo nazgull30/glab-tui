@@ -9,6 +9,7 @@ use crate::domain::notifications::Notification;
 use crate::domain::pipelines::{Job, Pipeline};
 use crate::domain::releases::Release;
 use crate::domain::runners::Runner;
+use crate::domain::wiki::WikiPage;
 use crate::event::Event;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -400,6 +401,24 @@ impl GlabBackend {
 
     fn encode_path(project: &str) -> String {
         project.replace('/', "%2F")
+    }
+
+    /// Percent-encode a wiki slug for use as an URL path segment.
+    ///
+    /// Nested pages are addressed as `dir%2Fpage_name` (GitLab docs), so the
+    /// path separator must be encoded too — this is *not* the same encoding
+    /// rule as the project path, where `/` stays literal.
+    fn encode_slug(slug: &str) -> String {
+        let mut out = String::with_capacity(slug.len());
+        for b in slug.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
     }
 
     async fn run_glab(&self, args: &[&str], desc: &str) -> Result<String> {
@@ -2549,6 +2568,37 @@ impl Backend for GlabBackend {
             .collect())
     }
 
+    // ── Wiki ──
+
+    async fn list_wiki_pages(&self, project: &str, page_size: usize) -> Result<Vec<WikiPage>> {
+        let encoded = Self::encode_path(project);
+        let endpoint = format!(
+            "/projects/{}/wikis?with_content=0&per_page={}",
+            encoded, page_size
+        );
+        let raw = self
+            .raw_api(&endpoint, "GET", None, "Fetching Wiki Pages")
+            .await?;
+        Ok(serde_json::from_str::<Vec<WikiPage>>(&raw)?
+            .into_iter()
+            .map(|mut p| {
+                // Metadata-only rows must never carry a stale/absent body.
+                p.content = None;
+                p
+            })
+            .collect())
+    }
+
+    async fn get_wiki_page(&self, project: &str, slug: &str) -> Result<WikiPage> {
+        let encoded = Self::encode_path(project);
+        let encoded_slug = Self::encode_slug(slug);
+        let endpoint = format!("/projects/{}/wikis/{}", encoded, encoded_slug);
+        let raw = self
+            .raw_api(&endpoint, "GET", None, "Fetching Wiki Page")
+            .await?;
+        Ok(serde_json::from_str::<WikiPage>(&raw)?)
+    }
+
     // ── Labels / Members / Misc ──
 
     async fn fetch_labels(&self, project: &str, per_request: usize) -> Result<Vec<Label>> {
@@ -2726,6 +2776,17 @@ impl Backend for GlabBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_slug_percent_encodes_nested_pages() {
+        // Nested pages must encode the path separator (GitLab docs:
+        // `dir%2Fpage_name`), unlike `encode_path` which keeps `/` literal.
+        assert_eq!(GlabBackend::encode_slug("home"), "home");
+        assert_eq!(GlabBackend::encode_slug("dir/page_name"), "dir%2Fpage_name");
+        assert_eq!(GlabBackend::encode_slug("a b"), "a%20b");
+        // Unreserved characters pass through unchanged.
+        assert_eq!(GlabBackend::encode_slug("Page-1._~"), "Page-1._~");
+    }
 
     #[test]
     fn merge_args_skip_confirmation_prompt() {

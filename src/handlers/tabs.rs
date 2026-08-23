@@ -1707,6 +1707,66 @@ pub async fn handle_active_tab_key(
                 handled = false;
             }
         }
+        crate::app::Tab::Wiki => {
+            let mut matched = false;
+            if let Some(selected_idx) = app.wiki.state.selected() {
+                let slug = app
+                    .filtered_wiki()
+                    .get(selected_idx)
+                    .map(|p| p.slug.clone());
+                if let Some(slug) = slug {
+                    // Already loaded (live or cache)? Nothing to fetch.
+                    let already_loaded = app
+                        .wiki
+                        .items
+                        .iter()
+                        .find(|p| p.slug == slug)
+                        .and_then(|p| p.content.as_ref())
+                        .is_some();
+                    if !already_loaded
+                        && keybinding_matches(&app.config.keybindings.wiki.view_page, key_event)
+                    {
+                        matched = true;
+                        let _ = tx.send(Event::CommandStarted(format!(
+                            "Fetching wiki page {}",
+                            slug
+                        )));
+                        let client = app.gitlab_client.clone();
+                        let project_context = app.project_context.clone();
+                        let tx = tx.clone();
+                        tokio::spawn(async move {
+                            if let Some(client) = client {
+                                match crate::domain::wiki::get_wiki_page(
+                                    &client,
+                                    &project_context,
+                                    &slug,
+                                )
+                                .await
+                                {
+                                    Ok(page) => {
+                                        if let Some(content) = page.content {
+                                            let _ = tx.send(Event::WikiPageContentFetched {
+                                                slug: page.slug,
+                                                content,
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Event::FetchFailed(
+                                            crate::app::Tab::Wiki,
+                                            format!("Failed to fetch wiki page: {}", e),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if !matched {
+                handled = false;
+            }
+        }
         crate::app::Tab::Terminal => {
             if keybinding_matches(&app.config.keybindings.terminal.toggle_wrap, &key_event) {
                 app.terminal_wrap = !app.terminal_wrap;
@@ -2147,6 +2207,9 @@ pub async fn handle_active_tab_key(
                         crate::app::Tab::Environments => {
                             app.environments.next(app.filtered_environments().len());
                         }
+                        crate::app::Tab::Wiki => {
+                            app.wiki.next(app.filtered_wiki().len());
+                        }
                         crate::app::Tab::Terminal => {
                             app.terminal_scroll = app.terminal_scroll.saturating_sub(1);
                         }
@@ -2191,6 +2254,9 @@ pub async fn handle_active_tab_key(
                         }
                         crate::app::Tab::Environments => {
                             app.environments.previous(app.filtered_environments().len());
+                        }
+                        crate::app::Tab::Wiki => {
+                            app.wiki.previous(app.filtered_wiki().len());
                         }
                         crate::app::Tab::Terminal => {
                             app.terminal_scroll = app.terminal_scroll.saturating_add(1);
