@@ -641,6 +641,41 @@ pub fn build_environment_document(
     }
 }
 
+/// Read-only inspector document for a wiki page.
+///
+/// When the Markdown body has been fetched (`page.content`), it is rendered as
+/// the document content; otherwise the fields alone describe the page and the
+/// content area hints at how to load it.
+pub fn build_wiki_document(page: &crate::domain::wiki::WikiPage) -> crate::app::EntityDocument {
+    let fields = vec![
+        crate::app::Field::read_only("Title", page.title.clone()),
+        crate::app::Field::read_only("Slug", page.slug.clone()),
+        crate::app::Field::read_only(
+            "Format",
+            page.format
+                .clone()
+                .unwrap_or_else(|| "markdown".to_string())
+                .to_uppercase(),
+        ),
+        crate::app::Field::read_only(
+            "Updated",
+            page.updated_at
+                .as_deref()
+                .map(crate::utils::format::time_ago)
+                .unwrap_or_else(|| "--".to_string()),
+        ),
+    ];
+    let content = match &page.content {
+        Some(md) => crate::app::InspectorContent::Markdown(md.clone()),
+        None => crate::app::InspectorContent::Empty("Press Enter to load this page"),
+    };
+    crate::app::EntityDocument {
+        title: format!("Wiki {}", page.title),
+        fields,
+        content,
+    }
+}
+
 pub fn apply_field_text_change(
     app: &mut App,
     entity_type: &str,

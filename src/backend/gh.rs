@@ -9,6 +9,7 @@ use crate::domain::notifications::Notification;
 use crate::domain::pipelines::{Job, Pipeline};
 use crate::domain::releases::Release;
 use crate::domain::runners::Runner;
+use crate::domain::wiki::WikiPage;
 use crate::event::Event;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -2294,6 +2295,16 @@ impl Backend for GhBackend {
                 user: None,
             })
             .collect())
+    }
+
+    // ── Wiki (unreachable: the tab is gated to GitLab) ──
+
+    async fn list_wiki_pages(&self, _project: &str, _page_size: usize) -> Result<Vec<WikiPage>> {
+        anyhow::bail!("Wiki pages are only available for GitLab repositories")
+    }
+
+    async fn get_wiki_page(&self, _project: &str, _slug: &str) -> Result<WikiPage> {
+        anyhow::bail!("Wiki pages are only available for GitLab repositories")
     }
 
     // ── Labels / Members / Misc ──

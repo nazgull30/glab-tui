@@ -533,6 +533,15 @@ pub fn render(f: &mut Frame, app: &mut App) {
             highlight_style,
             header_style,
         ),
+        Tab::Wiki => tabs::render_tab_wiki(
+            f,
+            app,
+            content_area,
+            detail_rect,
+            main_block.clone(),
+            highlight_style,
+            header_style,
+        ),
         Tab::Terminal => tabs::render_tab_terminal(
             f,
             app,

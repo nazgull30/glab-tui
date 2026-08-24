@@ -47,8 +47,32 @@ pub(crate) fn render_entity_inspector(
     f: &mut Frame,
     doc: &EntityDocument,
     area: Rect,
+    mode: InspectorMode<'_>,
+    label_colors: &HashMap<String, Color>,
+) {
+    render_entity_inspector_impl(f, doc, area, mode, label_colors, false);
+}
+
+/// Read-only inspector that always stacks the field list above the content
+/// pane, regardless of pane width (used by the Wiki tab, which prefers the
+/// fields on top and the rendered page below).
+pub(crate) fn render_entity_inspector_stacked(
+    f: &mut Frame,
+    doc: &EntityDocument,
+    area: Rect,
+    mode: InspectorMode<'_>,
+    label_colors: &HashMap<String, Color>,
+) {
+    render_entity_inspector_impl(f, doc, area, mode, label_colors, true);
+}
+
+fn render_entity_inspector_impl(
+    f: &mut Frame,
+    doc: &EntityDocument,
+    area: Rect,
     mut mode: InspectorMode<'_>,
     label_colors: &HashMap<String, Color>,
+    force_stacked: bool,
 ) {
     let icons = ICONS.read().unwrap();
     let theme = THEME.read().unwrap();
@@ -139,7 +163,7 @@ pub(crate) fn render_entity_inspector(
 
     let has_fields = !doc.fields.is_empty();
 
-    if has_content && has_fields && inner.width >= 70 {
+    if has_content && has_fields && !force_stacked && inner.width >= 70 {
         // Two panes: fields on the left, content on the right.
         let chunks = Layout::default()
             .direction(Direction::Horizontal)

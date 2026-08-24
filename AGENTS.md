@@ -48,6 +48,7 @@ The `namespace/project` context passed as `-R <repo>` to every `glab`/`gh` call 
     * [milestones.rs](src/domain/milestones.rs): Milestone structures.
     * [branches.rs](src/domain/branches.rs): Branch structures.
     * [deployments.rs](src/domain/deployments.rs): Environment and Deployment structures.
+    * [wiki.rs](src/domain/wiki.rs): `WikiPage` structures and `list_wiki_pages`/`get_wiki_page` (GitLab only — GitHub exposes no wiki REST API).
     * [workflow_inputs.rs](src/domain/workflow_inputs.rs): `WorkflowInput` / `WorkflowInputType` for `workflow_dispatch` prompt fields.
 * [src/fetch.rs](src/fetch.rs): `spawn_refresh_active_tab()` — dispatches per-tab data fetches; `derive_workflow()` — recomputes the derived MR `workflow` column after live fetches and cache loads.
 * [src/git_helpers.rs](src/git_helpers.rs): Git helpers — `detect_backend` (remote host + CLI auth → `BackendKind`), `parse_project_path` (remote-URL → `namespace/project`), `parse_remote_host`, `get_current_branch`, `slugify`, `get_workflow_files`.
@@ -248,8 +249,8 @@ Every interaction with GitLab/GitHub goes through `glab` or `gh` CLI. This secti
 | List members | `GET /projects/{}/members/all?per_page=100` | `glab repo members` only has add/remove |
 | Retry pipeline | `POST /projects/{}/pipelines/{}/retry` | `glab ci retry` is job-only; no pipeline retry subcommand |
 | MR approval/mergeability state | `glab api graphql` over `mergeRequests(iids: [...])` | `glab mr list` exposes neither axis; one bulk query fills the Approval/Mergeable columns (batched by `api_per_page`) |
-| List environments | `GET /projects/{}/environments?per_page=<N>` | No native command |
-| List deployments | `GET /projects/{}/deployments?per_page=<N>` | No native command |
+| List wiki pages | `GET /projects/{}/wikis?with_content=0&per_page=<N>` | No `glab wiki` subcommand; `with_content=0` keeps the list cheap. The tab is GitLab-only and hidden on GitHub, so this fetch only ever runs on GitLab |
+| Get wiki page | `GET /projects/{}/wikis/{slug}` | No `glab wiki` subcommand; nested slugs are addressed as `dir%2Fpage_name`, so slugs are fully percent-encoded (`GlabBackend::encode_slug`, unlike project paths) |
 
 ### GhBackend (`src/backend/gh.rs`)
 

@@ -10,6 +10,7 @@ use crate::domain::notifications::Notification;
 use crate::domain::pipelines::{Job, Pipeline};
 use crate::domain::releases::Release;
 use crate::domain::runners::Runner;
+use crate::domain::wiki::WikiPage;
 use crate::event::Event;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -321,6 +322,11 @@ pub trait Backend: Send + Sync {
         page_size: usize,
         environment: Option<&str>,
     ) -> Result<Vec<Deployment>>;
+
+    // ── Wiki (GitLab only — GitHub has no wiki REST API) ──
+    async fn list_wiki_pages(&self, project: &str, page_size: usize) -> Result<Vec<WikiPage>>;
+    /// Fetch a single page including its Markdown `content`.
+    async fn get_wiki_page(&self, project: &str, slug: &str) -> Result<WikiPage>;
 
     // ── Labels / Members / Misc ──
     async fn fetch_labels(

@@ -663,6 +663,7 @@ async fn main() -> Result<()> {
     app.pipeline_jobs = cache.pipeline_jobs;
     app.branches.items = cache.branches;
     app.environments.items = cache.environments;
+    app.wiki.items = cache.wiki_pages;
     app.milestone_issues_cache = cache.milestone_issues;
     app.cached_labels = cache.labels;
     if app.config.fetch_label_colors {
@@ -711,6 +712,9 @@ async fn main() -> Result<()> {
     }
     if !app.environments.items.is_empty() {
         app.loaded_tabs.insert(app::Tab::Environments);
+    }
+    if !app.wiki.items.is_empty() {
+        app.loaded_tabs.insert(app::Tab::Wiki);
     }
     app.update_filter_selection();
 
@@ -1353,6 +1357,31 @@ async fn main() -> Result<()> {
                     app.status_message = None;
                     app.update_filter_selection();
                 }
+                Event::WikiPagesFetched(pages) => {
+                    app.complete_loading_tab(app::Tab::Wiki, "Success");
+                    app.loaded_tabs.insert(app::Tab::Wiki);
+                    app.refreshed_tabs.insert(app::Tab::Wiki);
+                    app.status_message = None;
+                    app.wiki.items = pages;
+                    app.update_filter_selection();
+                    app.project_cache.wiki_pages = app.wiki.items.clone();
+                    crate::utils::cache::save_cache(&app.project_context, &app.project_cache);
+                }
+                Event::WikiPageContentFetched { slug, content } => {
+                    if let Some(page) = app.wiki.items.iter_mut().find(|p| p.slug == slug) {
+                        page.content = Some(content);
+                    }
+                    app.status_message = None;
+                    if let Some(pos) = app
+                        .terminal_commands
+                        .iter()
+                        .rposition(|cmd| cmd.command.contains("wiki") && cmd.status == "Running")
+                    {
+                        app.terminal_commands[pos].status = "Success".to_string();
+                    }
+                    app.project_cache.wiki_pages = app.wiki.items.clone();
+                    crate::utils::cache::save_cache(&app.project_context, &app.project_cache);
+                }
                 Event::FetchFailed(tab, err_msg) => {
                     app.complete_loading_tab(tab, &format!("Failed: {}", err_msg));
                     let has_cached_items = match tab {
@@ -1365,6 +1394,7 @@ async fn main() -> Result<()> {
                         app::Tab::Milestones => !app.milestones.items.is_empty(),
                         app::Tab::Branches => !app.branches.items.is_empty(),
                         app::Tab::Environments => !app.environments.items.is_empty(),
+                        app::Tab::Wiki => !app.wiki.items.is_empty(),
                         _ => false,
                     };
                     if has_cached_items {

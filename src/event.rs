@@ -55,6 +55,11 @@ pub enum Event {
     BranchesFetched(Vec<crate::domain::branches::Branch>),
     EnvironmentsFetched(Vec<crate::domain::deployments::Environment>),
     DeploymentsFetched(Vec<crate::domain::deployments::Deployment>),
+    WikiPagesFetched(Vec<crate::domain::wiki::WikiPage>),
+    WikiPageContentFetched {
+        slug: String,
+        content: String,
+    },
 }
 
 #[derive(Debug)]

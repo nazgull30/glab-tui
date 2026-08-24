@@ -794,9 +794,14 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
             },
             // ── Releases ──
             Shortcut {
-                category: "Releases",
+                category: "Environments",
                 key: s("Enter"),
-                action: "View release notes (toggle zoom)",
+                action: "View deployments for the selected environment",
+            },
+            Shortcut {
+                category: "Wiki",
+                key: s("Enter"),
+                action: "Load and preview the selected wiki page",
             },
             Shortcut {
                 category: "Releases",
@@ -986,6 +991,7 @@ pub(crate) fn render_overlays(f: &mut Frame, app: &mut App, size: Rect) {
                 Tab::Todos => &["Global & Nav", "TODOs"],
                 Tab::Branches => &["Global & Nav", "Branches"],
                 Tab::Environments => &["Global & Nav", "Environments"],
+                Tab::Wiki => &["Global & Nav", "Wiki"],
                 Tab::Terminal => &["Global & Nav", "Terminal"],
             }
         };
