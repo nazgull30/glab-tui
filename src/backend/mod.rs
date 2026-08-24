@@ -10,13 +10,15 @@ use crate::domain::notifications::Notification;
 use crate::domain::pipelines::{Job, Pipeline};
 use crate::domain::releases::Release;
 use crate::domain::runners::Runner;
+use crate::domain::wiki::WikiPage;
 use crate::event::Event;
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BackendKind {
     GitLab,
     GitHub,
@@ -146,6 +148,7 @@ pub trait Backend: Send + Sync {
         squash: bool,
         delete_branch: bool,
         strategy: Option<&str>,
+        auto_merge: bool,
     ) -> Result<()>;
     async fn toggle_mr_draft(&self, project: &str, iid: u64, is_draft: bool) -> Result<()>;
     async fn create_mr(
@@ -200,6 +203,7 @@ pub trait Backend: Send + Sync {
     // ── Browser ──
     async fn open_in_browser(&self, project: &str, entity: &str, id: &str) -> Result<()>;
     async fn open_pipeline_in_browser(&self, project: &str, id: &str) -> Result<()>;
+    async fn open_workflow_in_browser(&self, project: &str, workflow: &str) -> Result<()>;
     async fn open_job_in_browser(&self, project: &str, id: &str) -> Result<()>;
     async fn open_milestone_in_browser(&self, project: &str, id: &str) -> Result<()>;
 
@@ -318,6 +322,11 @@ pub trait Backend: Send + Sync {
         page_size: usize,
         environment: Option<&str>,
     ) -> Result<Vec<Deployment>>;
+
+    // ── Wiki (GitLab only — GitHub has no wiki REST API) ──
+    async fn list_wiki_pages(&self, project: &str, page_size: usize) -> Result<Vec<WikiPage>>;
+    /// Fetch a single page including its Markdown `content`.
+    async fn get_wiki_page(&self, project: &str, slug: &str) -> Result<WikiPage>;
 
     // ── Labels / Members / Misc ──
     async fn fetch_labels(

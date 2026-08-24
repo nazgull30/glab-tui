@@ -67,6 +67,7 @@ A terminal user interface (TUI) for GitLab and GitHub, built on top of [`glab`](
 - **Milestones** — progress bar column, inline editing, and milestone issue caching
 - **Branches** — browse branches with default/protected markers; create and delete branches inline
 - **Environments & Deployments** — browse environments and their deployment status, drilling into deployment history with `Enter`
+- **Wiki (GitLab)** — browse project wiki pages with fuzzy search; press `Enter` to load and preview a page's Markdown in the details pane (GitLab only — GitHub exposes no wiki REST API)
 - **Terminal** — live log of every `glab`/`gh` command the TUI executes, with success/failure status
 - **Real label colors** — the Labels column renders each label with its actual color from the API (`glab label list` / `gh label list`), falling back to the theme palette for light GitHub-style background-fill colors; toggle with `fetch_label_colors` in `config.toml`
 - **Columns Config Modal** — press `Tab` / `,` to open a centered popup overlay to toggle column visibility (`Space`), group by any column, set sort order, page size, and theme
@@ -208,6 +209,15 @@ gh auth login     # for GitHub repos
 ```
 
 The active project is detected automatically from the `origin` remote in the current working directory.
+For GitHub Enterprise or unusual hosting setups, set the backend explicitly in the repo-local config:
+
+```toml
+backend = "github" # or "gitlab"
+```
+
+The repo-local override takes precedence over automatic detection. Automatic detection recognizes
+`github.com` and checks both `gh auth status` and `glab auth status` for other hostnames; SSH aliases
+and hosts serving both platforms require the override.
 
 ### Config file
 
@@ -222,7 +232,7 @@ The generated file is fully annotated. Key sections:
 
 ```toml
 # Pick a built-in theme preset
-theme_preset = "default"   # default | tokyo-night | gruvbox | nord | catppuccin-mocha | dracula | rose-pine | rose-pine-moon | rose-pine-dawn | clean | ...
+theme_preset = "default"   # default | tokyo-night | gruvbox | nord | catppuccin-mocha | dracula | oled | github-dark-hc | rose-pine | rose-pine-moon | rose-pine-dawn | clean | ...
 
 # Items per API request (1-100) — lower this if your GitLab instance truncates
 # large JSON response bodies. GitLab-only; GitHub paginates with --limit.
@@ -324,7 +334,7 @@ glab-tui repos                      # list recently-used repositories
 
 ## Filtering, Grouping & Columns
 
-Every table tab (Issues, MRs/PRs, Pipelines, Jobs, Runners, Releases, Todos, Milestones, Branches, Environments) can be tailored with column visibility, value-based filters, grouping, and sort order — all from a single **Configure View** popup.
+Every table tab (Issues, MRs/PRs, Pipelines, Jobs, Runners, Releases, Todos, Milestones, Branches, Environments, Wiki) can be tailored with column visibility, value-based filters, grouping, and sort order — all from a single **Configure View** popup.
 
 ### Column configuration & value-based filtering
 
@@ -473,6 +483,8 @@ Press `v` on an MR/PR to open its diff. Use `Tab` to move focus between the **fi
 | `Enter` / `Space` | In file tree: open file; in diff: toggle zoom (hide/show file tree) |
 | `[` / `]` | Previous / next hunk |
 | `z` / `Z` | Collapse / expand all files |
+| `m` | Mark / unmark file as reviewed (on a directory: every file below it) |
+| `M` | Hide / show reviewed files in the file tree |
 | `d` | Toggle unified / side-by-side layout |
 | `v` / `V` | Start / stop multi-line selection for comments |
 | `c` | Add comment on current line / selection |
@@ -484,6 +496,8 @@ Press `v` on an MR/PR to open its diff. Use `Tab` to move focus between the **fi
 | `Ctrl+N` | Next search match |
 | `Ctrl+Shift+N` | Previous search match |
 | `?` / `F1` | Show help |
+
+**Marking files as reviewed.** On a large MR, press `m` to tick off a file you are done with — from the file tree, or from the diff pane, where it marks the file you are currently reading. Reviewed files get a check indicator and fade to muted; a directory fades **and folds itself** once every file below it is reviewed — cascading up through parents, so a finished branch collapses to a single line — and the tree header shows your progress (`12/200`). Unmarking reopens the directory, and a completed directory you reopen by hand stays open. Press `M` to hide reviewed files altogether and leave only the pending ones. Marks are stored per MR/PR in `~/.cache/glab-tui/<repo>.json` and restored the next time you open the same diff (files that are no longer part of the diff are dropped). They are local to `glab-tui` — GitLab's own "viewed" checkboxes are not synced.
 
 ---
 
@@ -603,6 +617,18 @@ On GitLab this tab shows **Todos**; on GitHub it shows **Notifications**.
 
 ---
 
+### Wiki tab (GitLab only)
+
+Browse project wiki pages. The tab is hidden on GitHub repositories, which expose no REST API for wiki content.
+
+> Remappable via `[keybindings.wiki]` in `config.toml`.
+
+| Key | Action | Config |
+|---|---|---|
+| `Enter` | Load and preview the selected page's Markdown in the details pane | `view_page` |
+
+---
+
 ### Terminal tab
 
 Logs every `glab` / `gh` command the TUI executes, with success/failure status.
@@ -690,7 +716,8 @@ src/
 │   ├── milestones.rs# Milestone type + list/edit
 │   ├── notifications.rs # Todo/notification type + list
 │   ├── branches.rs  # Branch type + list/create/delete
-│   └── deployments.rs # Environment + Deployment types
+│   ├── deployments.rs # Environment + Deployment types
+│   └── wiki.rs      # WikiPage type + list/get (GitLab only)
 ├── handlers/        # Keypress handlers
 │   ├── mod.rs
 │   ├── tabs.rs      # Per-tab keybinding handlers

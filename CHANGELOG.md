@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes
+- **Wide line numbers no longer shift the diff gutter** — the line-number field was formatted with `{:>4}`, a minimum rather than a maximum, so a five-digit number took a fifth cell and pushed that row's separator and content one column right of its neighbours. Any diff touching a large file — a generated spec, a lockfile — was full of such rows, in both the unified and side-by-side layouts. The column is now as wide as the widest line number in the diff, and diffs under 10 000 lines look exactly as before (#368).
+- **Tab-indented files keep their indentation in the diff view** — a tab reached the rendered buffer as-is and occupied a single cell there, so Go, Makefiles and other tab-indented sources displayed flush-left with their structure gone. Tabs are now expanded to spaces at tab stops as the diff is parsed, which is the one point every consumer derives from — the stored line content, the syntect highlighting computed from it, the search's match indices and the side-by-side pairs all stay in agreement about where a character sits (#364).
+- **Side-by-side padding rows no longer overdraw the gutter** — a row whose side has no counterpart line painted one extra cell in the gutter colour after the separator, so the gutter ran a column wider than on rows with a line and read as a ragged edge. That cell exists so a selected or search-matched empty row has somewhere to show its highlight, and it is now painted only when there is one. Both panels shared the bug and now share one helper (#366).
+
+### Features
+- **Mark files as reviewed in the diff view** — `m` marks (or unmarks) the selected file as reviewed; on a directory it flips every file below it at once. Reviewed files carry a check indicator and fade to muted in the file tree; a directory fades and folds itself once all of its files are reviewed, cascading up through parents so a finished branch collapses to one line (unmarking reopens it, and a directory reopened by hand stays open). The tree header tracks progress (`12/200`). `M` filters reviewed files out of the tree entirely — directories with nothing left to review go with them — so a 200-file MR shrinks to just the pending work. Marks persist per MR/PR in the project cache and are restored when the diff is reopened; paths no longer present in the diff are dropped on restore (#362).
+
+### Maintenance
+- **Nightly pre-release support in `scripts/release.sh`** — `INCREMENT=nightly` (or any tag matching `vX.Y.Z[-nightly][-.suffix]`, e.g. `v0.9.0-nightly` or `v0.9.0-nightly.20260822`) now drives a stripped-down release flow that skips the Cargo.toml bump, docs regen, prepare PR, GIFs, review/merge gate, Homebrew/Scoop syncs, Docker push, and crates.io publish; release notes and the GitHub release body are still updated. Set `BUMP_CARGO_FOR_NIGHTLY=1` to also bump `Cargo.toml` so `glab-tui --version` reflects the nightly tag (#371).
+
+---
+
+## [0.8.4] - 2026-08-13
+
+### Bug Fixes
+- **Theme-safe syntax highlighting** — The diff view's syntax highlighting no longer hardcodes a fixed syntect palette. `highlight_line_syntax` now derives the highlighting theme from the active app theme (`text_normal` foreground on the theme `bg`) and strips all syntect scope colors, so highlighted code always matches the active theme — including custom and light themes — and the reset theme is no longer serialized into saved configs (#313).
+- **GitHub Enterprise backend detection** — Backend detection now parses the remote host and, for non-`github.com` hosts, probes both `gh auth status --active --hostname <host>` and `glab auth status --hostname <host>`. A new repo-local `backend = "github" | "gitlab"` config key overrides automatic detection for ambiguous remotes (SSH aliases, hosts serving both platforms), and the shared detection logic is now used at startup, in the repo switcher, for diff review submission, and by `doctor` (#312).
+- **Milestone progress rendering** — `glab milestone list` now passes `--project`/`--group` (the previous `-R` flag was silently ignored, leaving the Milestones tab empty), and milestone issues are fetched by milestone **title** instead of iid — fixing the progress column and "Issues Status" detail stuck at 0%. Stale empty milestone-issue cache entries no longer block a re-fetch, and fetch errors surface through the failure toast instead of silently substituting an empty list (#303).
+- **Merge MRs without prompting (GitLab)** — `glab mr merge` runs with `--yes` so the TUI never hangs on the CLI's interactive confirmation, and multiple selected MRs can be merged in sequence from the merge-options selector (#310).
+- **Draft/Ready status editing** — The MR/PR edit-menu status field now actually applies the change (updates the local row and calls the backend toggle) instead of silently discarding it, and the field is available for GitHub PRs as well (#308).
+- **Help overlay polish** — `q` is consumed by the help search input instead of quitting or closing the overlay, and the help screen now separates "Quit program" (the remappable quit key) from "Close active overlay" (`Esc`) (#309, #311).
+
+### Maintenance
+- **Dependencies** — `clap` bumped `4.6.4` → `4.6.6` (#307).
+- **CI** — pinned Actions refreshed: `dtolnay/rust-toolchain` and `Swatinem/rust-cache` `2.9.1` → `2.9.2` (#305, #306).
+
+---
+
 ## [0.8.3] - 2026-08-04
 
 ### Features

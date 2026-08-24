@@ -16,6 +16,8 @@ pub struct ProjectCache {
     pub branches: Vec<crate::domain::branches::Branch>,
     pub environments: Vec<crate::domain::deployments::Environment>,
     #[serde(default)]
+    pub wiki_pages: Vec<crate::domain::wiki::WikiPage>,
+    #[serde(default)]
     pub milestone_issues: HashMap<u64, Vec<crate::domain::issues::Issue>>,
     #[serde(default)]
     pub labels: Vec<String>,
@@ -23,6 +25,9 @@ pub struct ProjectCache {
     pub label_colors: HashMap<String, String>,
     #[serde(default)]
     pub members: Vec<String>,
+    /// Files marked as reviewed in the diff view, keyed by MR/PR iid.
+    #[serde(default)]
+    pub reviewed_files: HashMap<u64, Vec<String>>,
 }
 
 fn get_cache_file_path(project_context: &str) -> PathBuf {
@@ -371,5 +376,32 @@ mod tests {
 
         assert_eq!(deserialized.labels[0], "bug");
         assert_eq!(deserialized.members[1], "@user2");
+    }
+
+    #[test]
+    fn test_project_cache_wiki_pages_backward_compat() {
+        // Cache files written before the Wiki tab exist have no `wiki_pages`
+        // key; `#[serde(default)]` must keep them loadable.
+        let legacy_json = r#"{
+            "issues": [], "mrs": [], "pipelines": [], "runners": [],
+            "releases": [], "todos": [], "milestones": [],
+            "pipeline_jobs": {}, "branches": [], "environments": []
+        }"#;
+        let old_cache: ProjectCache = serde_json::from_str(legacy_json).unwrap();
+        assert!(old_cache.wiki_pages.is_empty());
+
+        let mut cache = ProjectCache::default();
+        cache.wiki_pages = vec![crate::domain::wiki::WikiPage {
+            slug: "home".to_string(),
+            title: "home".to_string(),
+            format: Some("markdown".to_string()),
+            updated_at: None,
+            encoding: None,
+            content: Some("body".to_string()),
+        }];
+        let serialized = serde_json::to_string(&cache).unwrap();
+        let deserialized: ProjectCache = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized.wiki_pages.len(), 1);
+        assert_eq!(deserialized.wiki_pages[0].content.as_deref(), Some("body"));
     }
 }
